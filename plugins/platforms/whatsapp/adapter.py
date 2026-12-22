@@ -632,6 +632,9 @@ _TEXT_INJECT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".
 # Bridge bodies rendered from a shared contact's name/vCard or a place's name: not the sender's words, so
 # their ``@`` references stay literal.
 _THIRD_PARTY_TEXT_TYPES = frozenset({"contact", "contacts", "location", "live_location"})
+# TEXT events that act on another message (a reaction, a vote on our poll). Their metadata describes the whole
+# event, so joined with typed text they would label the user's own message as a reaction (#80062).
+_MESSAGE_SIGNAL_TYPES = frozenset({"reactionMessage", "pollUpdateMessage"})
 _MAX_TEXT_INJECT_BYTES = 100 * 1024  # matches Telegram/Discord/Slack
 _NATIVE_MEDIA_TYPES = {"location": MessageType.LOCATION, "live_location": MessageType.LOCATION, "sticker": MessageType.STICKER}
 # Inbound mediaType substring → kind; ptt = WhatsApp voice note, so "ptt" must precede "audio".
@@ -1414,6 +1417,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             await asyncio.sleep(1)  # Poll interval
 
     async def _process_inbound(self, msg_data: dict[str, Any]) -> None:
+        if _is_removed_reaction(msg_data):
+            logger.debug("[%s] Ignoring a removed reaction", self.name)
+            return
         event = await self._build_message_event(msg_data)
         if event:
             # Fire-and-forget: a slow bridge /read must not delay dispatch.
@@ -1421,10 +1427,17 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             tasks = self.__dict__.setdefault("_background_tasks", set())  # object.__new__ fixtures lack it
             tasks.add(receipt)
             receipt.add_done_callback(tasks.discard)
-            if event.message_type == MessageType.TEXT:
+            if _is_message_signal(event):
+                await self._flush_text_batch_now(self._text_batch_key(event))  # text typed before it goes first
+                await self.handle_message(event)
+            elif event.message_type == MessageType.TEXT:
                 self._enqueue_text_event(event)
             else:
                 await self.handle_message(event)
+
+    def _can_merge_text_debounce_events(self, existing: MessageEvent, event: MessageEvent) -> bool:
+        return (not _is_message_signal(existing) and not _is_message_signal(event)
+                and super()._can_merge_text_debounce_events(existing, event))
 
     def _may_transcribe_at_gate(self, data: dict[str, Any]) -> bool:
         """A group ``ptt`` the spoken-wake-word gate may transcribe (opt-in ``voice_mention_patterns``)."""
@@ -1647,6 +1660,16 @@ _WA_EXT_MEDIA_TYPE = {
     **dict.fromkeys((".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"), "video"),
     **dict.fromkeys((".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac"), "audio"),
 }
+
+
+def _is_message_signal(event: MessageEvent) -> bool:
+    return (event.metadata or {}).get("whatsapp_native_type") in _MESSAGE_SIGNAL_TYPES
+
+
+def _is_removed_reaction(data: dict[str, Any]) -> bool:
+    """WhatsApp reports a removed reaction as a reaction with an empty emoji."""
+    reaction = (data.get("nativeMetadata") or {}).get("reaction")
+    return isinstance(reaction, dict) and not reaction.get("text")
 
 
 def _bridge_media_type(file_path: str, is_voice: bool, force_document: bool) -> str:
