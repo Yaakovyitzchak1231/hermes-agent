@@ -16,37 +16,76 @@ _SUMMARY_INPUT_WINDOW_RATIO = 0.50
 _SUMMARY_INPUT_CHARS_PER_TOKEN = 3
 
 
+def _positive_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 class SummaryInputSamplingMixin:
     _SUMMARY_INPUT_MAX_CHARS: int = _DEFAULT_SUMMARY_INPUT_MAX_CHARS
+    _effective_aux_context: int | None = None
+    _effective_aux_model: str | None = None
+
+    def _sync_effective_aux_context_on_model_update(self, runtime_changed: bool) -> None:
+        """Clear or refresh ``_effective_aux_context`` when the main model or its window changes."""
+        if runtime_changed:
+            self._effective_aux_context = None
+            self._effective_aux_model = None
+            return
+        if self._effective_aux_context is None:
+            return
+        model = (getattr(self, "model", "") or "").strip()
+        summary_model = (getattr(self, "summary_model", "") or "").strip()
+        probed_model = (getattr(self, "_effective_aux_model", None) or "").strip()
+        fallen_back = bool(getattr(self, "_summary_model_fallen_back", False))
+        shares_main_route = fallen_back or (
+            (not summary_model or summary_model == model)
+            and (not probed_model or probed_model == model)
+        )
+        if shares_main_route:
+            self._effective_aux_context = _positive_int(getattr(self, "context_length", None))
+
+    def _resolve_summary_window(self) -> tuple[int | None, bool, bool]:
+        """Resolve ``(window_tokens, use_main_budget, apply_aux_ceiling)`` for the active summary route."""
+        model = (getattr(self, "model", "") or "").strip()
+        summary_model = (getattr(self, "summary_model", "") or "").strip()
+        probed_model = (getattr(self, "_effective_aux_model", None) or "").strip()
+        ctx = _positive_int(getattr(self, "context_length", None))
+        if getattr(self, "_summary_model_fallen_back", False):
+            return ctx, True, False
+
+        aux_ctx = _positive_int(getattr(self, "_effective_aux_context", None))
+        if summary_model:
+            override_mismatches_probe = bool(probed_model and probed_model != summary_model)
+            if summary_model == model:
+                if override_mismatches_probe:
+                    return ctx, True, False
+                return (aux_ctx if aux_ctx is not None else ctx), True, True
+            if override_mismatches_probe:
+                return None, False, False
+            return aux_ctx, False, True
+
+        use_main_budget = not probed_model or probed_model == model
+        return (aux_ctx if aux_ctx is not None else ctx), use_main_budget, True
 
     def _effective_summary_input_max_chars(self) -> int:
-        """Compute the active summarizer input cap from the resolved auxiliary context window."""
+        """Compute the active summarizer input cap from the selected summary route's context window."""
         configured_cap = getattr(self, "_SUMMARY_INPUT_MAX_CHARS", _DEFAULT_SUMMARY_INPUT_MAX_CHARS)
         if configured_cap != _DEFAULT_SUMMARY_INPUT_MAX_CHARS:
             return int(configured_cap)
 
-        summary_model = getattr(self, "summary_model", "") or ""
-        model = getattr(self, "model", "") or ""
-        same_as_main = not summary_model or summary_model == model
-
-        aux_window = getattr(self, "_effective_aux_context", None)
-        if not (isinstance(aux_window, int) and not isinstance(aux_window, bool) and aux_window > 0):
-            aux_window = None
-        if aux_window is None and same_as_main:
-            ctx = getattr(self, "context_length", None)
-            if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
-                aux_window = ctx
+        aux_window, use_main_budget, apply_aux_ceiling = self._resolve_summary_window()
         if aux_window is None:
             return _DEFAULT_SUMMARY_INPUT_MAX_CHARS
 
-        aux_ceiling = getattr(self, "_aux_context_ceiling", None)
-        if isinstance(aux_ceiling, int) and not isinstance(aux_ceiling, bool) and aux_ceiling > 0:
-            aux_window = min(aux_window, aux_ceiling)
+        if apply_aux_ceiling:
+            aux_ceiling = _positive_int(getattr(self, "_aux_context_ceiling", None))
+            if aux_ceiling is not None:
+                aux_window = min(aux_window, aux_ceiling)
 
         usable_tokens = aux_window
-        if same_as_main:
-            max_tokens = getattr(self, "max_tokens", None)
-            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and 0 < max_tokens < aux_window:
+        if use_main_budget:
+            max_tokens = _positive_int(getattr(self, "max_tokens", None))
+            if max_tokens is not None and max_tokens < aux_window:
                 usable_tokens = aux_window - max_tokens
 
         scaled = int(usable_tokens * _SUMMARY_INPUT_WINDOW_RATIO * _SUMMARY_INPUT_CHARS_PER_TOKEN)

@@ -2414,9 +2414,9 @@ class ContextCompressor(
         # A switch that genuinely changes the output budget passes the new value explicitly. (#43547)
         if max_tokens is not None:
             self.max_tokens = self._coerce_max_tokens(max_tokens)
-        if runtime_changed:
-            # Main runtime changed: drop probed aux ceiling/context so the next probe re-measures (#114707).
-            self._aux_context_ceiling = self._effective_aux_context = None
+        if runtime_changed:  # Main runtime changed: drop probed aux ceiling so next probe re-measures (#114707).
+            self._aux_context_ceiling = None
+        self._sync_effective_aux_context_on_model_update(runtime_changed)
         self._base_threshold_percent, self.threshold_percent, self.threshold_tokens = self._derive_trigger(
             model, context_length, provider)
         self._apply_threshold_tokens_cap()
@@ -2555,7 +2555,7 @@ class ContextCompressor(
         self.threshold_tokens_cap = self._coerce_threshold_tokens_cap(threshold_tokens_cap)
         # Aux summariser window installed by the feasibility probe; None until it runs.
         self._aux_context_ceiling: int | None = None
-        self._effective_aux_context: int | None = None
+        self._effective_aux_context = self._effective_aux_model = None
         self.protect_first_n, self.protect_last_n = protect_first_n, protect_last_n
         # Proactive prune runs independently of the full-compression trigger. 0 = disabled.
         self.proactive_prune_tokens = int(proactive_prune_tokens or 0)

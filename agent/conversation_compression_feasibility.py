@@ -65,6 +65,7 @@ def _drop_stale_ceiling(agent: Any) -> None:
         clear_cooldown()
     if compressor is not None:
         compressor._effective_aux_context = None
+        compressor._effective_aux_model = None
     if getattr(compressor, "_aux_context_ceiling", None) is not None:
         compressor._aux_context_ceiling = None
         compressor.update_model(compressor.model, compressor.context_length, base_url=compressor.base_url,

@@ -2055,7 +2055,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
                 f"detected value if it is wrong."
             )
         if aux_context:
-            agent.context_compressor._effective_aux_context = aux_context
+            agent.context_compressor._effective_aux_context, agent.context_compressor._effective_aux_model = aux_context, aux_model
         if aux_context < agent.context_compressor.threshold_tokens:
             _lower_threshold_to_aux_context(
                 agent, aux_model=aux_model, aux_context=aux_context, aux_provider=_aux_cfg_provider,

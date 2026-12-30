@@ -152,22 +152,134 @@ class TestEffectiveSummaryInputMaxChars:
             model="claude-opus-5-6[1m]", quiet_mode=True, config_context_length=1_000_000,
         )
         c._effective_aux_context = 1_000_000
+        c._effective_aux_model = "claude-opus-5-6[1m]"
 
-        # Same-runtime window recompute preserves _effective_aux_context.
-        c.update_model("claude-opus-5-6[1m]", 900_000)
-        assert c._effective_aux_context == 1_000_000
+        # Same-runtime window shrink on main route refreshes _effective_aux_context.
+        c.update_model("claude-opus-5-6[1m]", 200_000)
+        assert c._effective_aux_context == 200_000
+        assert c._effective_summary_input_max_chars() == 300_000
 
-        # Runtime switch clears _effective_aux_context.
+        # Runtime switch clears _effective_aux_context and _effective_aux_model.
         c.update_model("smaller-model", 100_000)
         assert c._effective_aux_context is None
+        assert c._effective_aux_model is None
         assert c._effective_summary_input_max_chars() == _SUMMARY_INPUT_MAX_CHARS
 
-        # _drop_stale_ceiling clears _effective_aux_context even when _aux_context_ceiling is None.
+        # _drop_stale_ceiling clears _effective_aux_context and _effective_aux_model even when ceiling is None.
         c._effective_aux_context = 1_000_000
+        c._effective_aux_model = "big-aux-model"
         c._aux_context_ceiling = None
         agent = SimpleNamespace(context_compressor=c, _compression_feasibility_checked=True)
         _drop_stale_ceiling(agent)
         assert c._effective_aux_context is None
+        assert c._effective_aux_model is None
+
+    def test_update_model_same_runtime_shrink_preserves_independent_aux_and_refreshes_main_route(self):
+        # Independent auxiliary summary_model: shrinking main context_length preserves _effective_aux_context.
+        c_indep = ContextCompressor(
+            model="claude-opus-5-6[1m]",
+            summary_model_override="big-aux-model",
+            quiet_mode=True,
+            config_context_length=1_000_000,
+        )
+        c_indep._effective_aux_context = 1_000_000
+        c_indep._effective_aux_model = "big-aux-model"
+        c_indep.update_model("claude-opus-5-6[1m]", 200_000)
+        assert c_indep._effective_aux_context == 1_000_000
+        assert c_indep._effective_summary_input_max_chars() == _SUMMARY_INPUT_HARD_MAX_CHARS
+
+        # Independent probed aux model (configured via auxiliary.compression, summary_model==""): preserved.
+        c_probed = ContextCompressor(
+            model="claude-opus-5-6[1m]", quiet_mode=True, config_context_length=1_000_000,
+        )
+        c_probed._effective_aux_context = 1_000_000
+        c_probed._effective_aux_model = "big-aux-model"
+        c_probed.update_model("claude-opus-5-6[1m]", 200_000)
+        assert c_probed._effective_aux_context == 1_000_000
+        assert c_probed._effective_summary_input_max_chars() == _SUMMARY_INPUT_HARD_MAX_CHARS
+
+        # Explicit summary_model == model (shares main route): shrinking refreshes _effective_aux_context.
+        c_same = ContextCompressor(
+            model="claude-opus-5-6[1m]",
+            summary_model_override="claude-opus-5-6[1m]",
+            quiet_mode=True,
+            config_context_length=1_000_000,
+            max_tokens=16_000,
+        )
+        c_same._effective_aux_context = 1_000_000
+        c_same._effective_aux_model = "claude-opus-5-6[1m]"
+        c_same.update_model("claude-opus-5-6[1m]", 200_000)
+        assert c_same._effective_aux_context == 200_000
+        assert c_same._effective_summary_input_max_chars() == int((200_000 - 16_000) * 0.50 * 3)
+
+    def test_summary_model_fallen_back_uses_main_window_and_recalculates_retry_prompt(self):
+        c = ContextCompressor(
+            model="small-main-model",
+            summary_model_override="big-aux-model",
+            quiet_mode=True,
+            config_context_length=128_000,
+            max_tokens=8_000,
+            tail_mode="lean",
+        )
+        c._effective_aux_context = 1_000_000
+        c._effective_aux_model = "big-aux-model"
+        assert c._effective_summary_input_max_chars() == _SUMMARY_INPUT_HARD_MAX_CHARS
+
+        # Direct flag check: fallen back to main model uses main context_length minus max_tokens.
+        c._summary_model_fallen_back = True
+        expected_main_cap = int((128_000 - 8_000) * 0.50 * 3)  # 180_000
+        assert c._effective_summary_input_max_chars() == expected_main_cap
+
+        # End-to-end _generate_summary: first call uses 1M aux cap (~400K unsampled), fails,
+        # falls back to main model, and retry rebuilds the prompt under the 180K main cap.
+        c._summary_model_fallen_back = False
+        turns = _make_turns(80, body_chars=5_000)
+        seen_prompt_lens: list[int] = []
+
+        def fake_call_llm(**kwargs):
+            prompt_len = sum(len(m.get("content") or "") for m in kwargs["messages"])
+            seen_prompt_lens.append(prompt_len)
+            if len(seen_prompt_lens) == 1:
+                kwargs["route_info"].update({"provider": "openrouter", "model": "big-aux-model"})
+                raise RuntimeError("500 upstream error on aux model")
+            kwargs["route_info"].update({"provider": "anthropic", "model": "small-main-model"})
+            return _llm_response()
+
+        with patch("agent.context_compressor.call_llm", side_effect=fake_call_llm):
+            c._begin_compression_telemetry(current_tokens=100_000)
+            summary = c._generate_summary(turns)
+
+        assert summary is not None
+        assert len(seen_prompt_lens) == 2
+        assert seen_prompt_lens[0] > 400_000
+        assert seen_prompt_lens[1] < 210_000
+        telemetry = c._active_compression_telemetry or {}
+        assert telemetry["summary_input_sampled_chars"] <= expected_main_cap
+        assert telemetry["summary_input_omitted_chars"] > 0
+
+    def test_summary_model_override_mismatching_probed_route_does_not_reuse_stale_aux_context(self):
+        # Separate override differing from probed 1M aux route falls back to 160K floor.
+        c_sep = ContextCompressor(
+            model="small-main-model",
+            summary_model_override="custom-small-override",
+            quiet_mode=True,
+            config_context_length=128_000,
+        )
+        c_sep._effective_aux_context = 1_000_000
+        c_sep._effective_aux_model = "configured-1m-aux"
+        assert c_sep._effective_summary_input_max_chars() == _SUMMARY_INPUT_MAX_CHARS
+
+        # Override matching self.model while probed route was a 1M aux model uses main context_length.
+        c_main = ContextCompressor(
+            model="medium-main-model",
+            summary_model_override="medium-main-model",
+            quiet_mode=True,
+            config_context_length=200_000,
+            max_tokens=16_000,
+        )
+        c_main._effective_aux_context = 1_000_000
+        c_main._effective_aux_model = "configured-1m-aux"
+        assert c_main._effective_summary_input_max_chars() == int((200_000 - 16_000) * 0.50 * 3)
 
     def test_feasibility_probe_records_effective_aux_context_even_without_lowering_threshold(self):
         c = ContextCompressor(
