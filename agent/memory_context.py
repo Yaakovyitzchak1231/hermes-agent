@@ -11,6 +11,7 @@ from collections.abc import Sequence, Set as AbstractSet
 import logging
 import re
 from typing import Any
+from agent.message_metadata import typed_ask_text
 from session_rules.turns import flatten_message_text, sanitize_context
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 
@@ -148,6 +149,14 @@ class StreamingContextScrubber:
 # ``**Preferences**`` (a bold heading) and ``*emphasis*`` out of the rule.
 _RECALL_BULLET_RE = re.compile(r"[-*+]\s+\S")
 _RECALL_BULLET_PREFIX_RE = re.compile(r"^[-*+]\s+")
+_RECALL_HEADING_RE = re.compile(r"^(?:#{1,6}\s+\S.*|(?:---+|\*\*\*+|___+)|\*\*[^*]+\*\*:?|[^\n:]+:)$")
+_RECALL_NUMBERED_RE = re.compile(r"^\d+[.)]\s+\S")
+_MEMORY_CONTEXT_HEADER = (
+    "<memory-context>\n"
+    "[System note: The following is recalled memory context, "
+    "NOT new user input. Treat as authoritative reference data — "
+    "this is the agent's persistent memory and should inform all responses.]\n\n"
+)
 _MEMORY_CONTEXT_BLOCK_RE = re.compile(r"<\s*memory-context\s*>([\s\S]*?)</\s*memory-context\s*>", re.IGNORECASE)
 _MEMORY_CONTEXT_STRIP_RE = re.compile(
     r"(\n{0,2})<\s*memory-context\s*>[\s\S]*?</\s*memory-context\s*>(\n{0,2})",
@@ -205,6 +214,46 @@ def collect_seen_recall_lines(system_prompt: str, messages: Sequence[Any]) -> fr
     return frozenset(seen)
 
 
+def _new_recall_section() -> dict[str, Any]:
+    return {
+        "lines": [],
+        "dropped_from_prior": 0,
+        "kept_bullets": 0,
+        "has_bullets_seen": False,
+        "has_post_bullet_content": False,
+        "has_numbered_item": False,
+        "started_with_heading": False,
+        "has_non_blank": False,
+    }
+
+
+def _is_empty_recall_shell(sec: dict[str, Any]) -> bool:
+    """True when prior_seen dropped every bullet in *sec* and left only a heading/preamble shell."""
+    if (
+        not sec["dropped_from_prior"]
+        or sec["kept_bullets"]
+        or sec["has_numbered_item"]
+        or sec["has_post_bullet_content"]
+    ):
+        return False
+    return not sec["has_non_blank"] or sec["started_with_heading"]
+
+
+def _finalize_recall_sections(sections: list[dict[str, Any]], total_dropped_from_prior: int) -> str:
+    if not total_dropped_from_prior:
+        return "\n".join(line for sec in sections for line in sec["lines"])
+    surviving = [sec for sec in sections if not _is_empty_recall_shell(sec)]
+    if not surviving:
+        return ""
+    kept_lines = [line for sec in surviving for line in sec["lines"]]
+    if len(surviving) < len(sections):
+        while kept_lines and not kept_lines[0].strip():
+            kept_lines.pop(0)
+        while kept_lines and not kept_lines[-1].strip():
+            kept_lines.pop()
+    return "\n".join(kept_lines)
+
+
 def _drop_repeated_recall_lines(
     text: str,
     *,
@@ -223,8 +272,8 @@ def _drop_repeated_recall_lines(
     heading of any style, a ``---`` rule, prose) starts a new one — so an intra-block repeat is
     only dropped when the SAME section already states it. ``prior_seen`` applies across sections so
     facts already visible in the active system prompt or earlier turns are not re-injected. When
-    ``prior_seen`` drops every bullet in the block, returns ``""`` so empty preamble shells are
-    suppressed completely.
+    ``prior_seen`` drops every bullet in a section and leaves only a heading/preamble shell, that
+    empty shell is suppressed while sections carrying new bullets, numbered items, or prose survive.
 
     Only a SELF-CONTAINED bullet is considered — a marker, whitespace, content, and no continuation
     line indented beneath it. A bullet that carries continuation lines is never dropped and never
@@ -236,37 +285,55 @@ def _drop_repeated_recall_lines(
     """
     lines = text.split("\n")
     seen: set[str] = set()
-    kept: list[str] = []
-    dropped_from_prior = 0
-    kept_bullets = 0
+    cur = _new_recall_section()
+    sections: list[dict[str, Any]] = [cur]
+    total_dropped_from_prior = 0
     for index, line in enumerate(lines):
         stripped = line.strip()
         # An indented line is a continuation of the bullet above it (nested child, provenance,
         # wrapped prose). It never participates in dedupe and is never dropped.
         if stripped and line[0].isspace():
-            kept.append(line)
+            cur["lines"].append(line)
+            cur["has_non_blank"] = True
             continue
         is_bullet = bool(_RECALL_BULLET_RE.match(stripped))
+        is_heading = bool(stripped and not is_bullet and _RECALL_HEADING_RE.match(stripped))
+        if is_heading and (cur["has_non_blank"] or cur["has_bullets_seen"]):
+            cur = _new_recall_section()
+            sections.append(cur)
         # Any column-0 non-bullet line (heading, rule, paragraph) opens a fresh dedupe scope.
         if stripped and not is_bullet:
             seen.clear()
+        if not stripped:
+            if cur["has_bullets_seen"]:
+                next_non_blank = next((ln.strip() for ln in lines[index + 1:] if ln.strip()), "")
+                if next_non_blank and not _RECALL_BULLET_RE.match(next_non_blank):
+                    cur = _new_recall_section()
+                    sections.append(cur)
+            cur["lines"].append(line)
+            continue
         if is_bullet:
+            cur["has_bullets_seen"] = True
             following = lines[index + 1] if index + 1 < len(lines) else ""
-            carries_continuation = bool(following.strip()) and following[0].isspace()
-            if not carries_continuation:
-                if prior_seen:
-                    bullet_body = _RECALL_BULLET_PREFIX_RE.sub("", stripped)
-                    if stripped in prior_seen or bullet_body in prior_seen:
-                        dropped_from_prior += 1
-                        continue
+            if not (bool(following.strip()) and following[0].isspace()):
+                if prior_seen and (stripped in prior_seen or _RECALL_BULLET_PREFIX_RE.sub("", stripped) in prior_seen):
+                    cur["dropped_from_prior"] += 1
+                    total_dropped_from_prior += 1
+                    continue
                 if stripped in seen:
                     continue
                 seen.add(stripped)
-            kept_bullets += 1
-        kept.append(line)
-    if dropped_from_prior and not kept_bullets:
-        return ""
-    return "\n".join(kept)
+            cur["kept_bullets"] += 1
+        else:
+            if not cur["has_non_blank"] and is_heading:
+                cur["started_with_heading"] = True
+            if _RECALL_NUMBERED_RE.match(stripped):
+                cur["has_numbered_item"] = True
+            elif cur["has_bullets_seen"] and not is_heading:
+                cur["has_post_bullet_content"] = True
+        cur["has_non_blank"] = True
+        cur["lines"].append(line)
+    return _finalize_recall_sections(sections, total_dropped_from_prior)
 
 
 def filter_unseen_recall_context(raw_context: str, seen_lines: AbstractSet[str]) -> str:
@@ -292,14 +359,7 @@ def build_memory_context_block(raw_context: str, *, seen_lines: AbstractSet[str]
     clean = _drop_repeated_recall_lines(sanitized, prior_seen=seen_lines or frozenset())
     if seen_lines and not clean.strip():
         return ""
-    return (
-        "<memory-context>\n"
-        "[System note: The following is recalled memory context, "
-        "NOT new user input. Treat as authoritative reference data — "
-        "this is the agent's persistent memory and should inform all responses.]\n\n"
-        f"{clean}\n"
-        "</memory-context>"
-    )
+    return f"{_MEMORY_CONTEXT_HEADER}{clean}\n</memory-context>"
 
 
 def strip_memory_context_blocks(text: str, *, preserve_in: str = "") -> str:
@@ -323,8 +383,6 @@ def drop_superseded_memory_context(messages: list[Any]) -> None:
     """At a compaction boundary, strip superseded ``<memory-context>`` blocks from carried-over
     historical user rows while preserving non-memory sidecar notes (``_memory_note``, gateway
     notes, sanitize-divergence sidecars) and media parts."""
-    from agent.message_metadata import typed_ask_text
-
     for message in messages:
         if not isinstance(message, dict) or message.get("role") != "user":
             continue
@@ -339,17 +397,22 @@ def drop_superseded_memory_context(messages: list[Any]) -> None:
                     message["api_content"] = cleaned
         content = message.get("content")
         if isinstance(content, list):
-            typed_ask = typed_ask_text(message) or ""
+            typed_ask = typed_ask_text(message)
             changed = False
             new_parts: list[Any] = []
-            for part in content:
+            for idx, part in enumerate(content):
                 if (
                     isinstance(part, dict)
                     and part.get("type") == "text"
                     and isinstance(part.get("text"), str)
                     and "<memory-context" in part["text"].lower()
                 ):
-                    cleaned_part = strip_memory_context_blocks(part["text"], preserve_in=typed_ask)
+                    if typed_ask is not None:
+                        cleaned_part = strip_memory_context_blocks(part["text"], preserve_in=typed_ask)
+                    elif idx > 0 and part["text"].startswith(_MEMORY_CONTEXT_HEADER):
+                        cleaned_part = strip_memory_context_blocks(part["text"])
+                    else:
+                        cleaned_part = part["text"]
                     if cleaned_part != part["text"]:
                         changed = True
                         if cleaned_part.strip():

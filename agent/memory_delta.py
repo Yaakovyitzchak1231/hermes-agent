@@ -14,6 +14,7 @@ import re
 from collections.abc import Iterator
 from typing import Any, Optional
 
+from agent.memory_context import drop_superseded_memory_context
 from session_rules.turns import flatten_message_text
 
 _HEAD = ("[System: Saved memory changed after you last saw it in this conversation. What changed is listed below "
@@ -142,8 +143,6 @@ def without_memory_note(text: str) -> str:
 def drop_superseded_notes(agent: Any, messages: list[Any]) -> None:
     """Compaction rebuilt the prompt from saved memory: older notes and ``<memory-context>`` blocks on the
     kept rows, and this turn's own note when its context is composed again, must not contradict it."""
-    from agent.memory_context import drop_superseded_memory_context
-
     agent._memory_note_superseded = True
     for message in messages:
         if isinstance(message, dict) and any(_notes(message)):
