@@ -20,7 +20,10 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
-from agent.memory_context import build_memory_context_block, sanitize_context
+from agent.memory_context import (
+    build_memory_context_block, collect_seen_recall_lines, filter_unseen_recall_context, sanitize_context,
+)
+from agent.replay_cleanup import canonicalize_replay_history
 from agent.memory_provider import is_trivial_prompt
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, flatten_message_text, message_uid_or_none,
@@ -123,18 +126,18 @@ def _agent_stale_thinking_on_wire(agent: Any) -> bool:
 
 
 def compose_multimodal_context_part(
-    ext_prefetch_cache: str, plugin_user_context: str,
+    ext_prefetch_cache: str, plugin_user_context: str, *, seen_lines: Any = None,
 ) -> Optional[str]:
     """The ephemeral context of one turn (memory prefetch + ``pre_llm_call``) as one text
     block; ``None`` when nothing is injected. The string sidecar appends it to ``content``;
     a multimodal (list) turn carries it as a durable text part (#71998)."""
-    fenced = build_memory_context_block(ext_prefetch_cache) if ext_prefetch_cache else ""
+    fenced = build_memory_context_block(ext_prefetch_cache, seen_lines=seen_lines) if ext_prefetch_cache else ""
     injections = [part for part in (fenced, plugin_user_context) if part]
     return "\n\n".join(injections) if injections else None
 
 
 def compose_user_api_content(
-    content: Any, ext_prefetch_cache: str, plugin_user_context: str
+    content: Any, ext_prefetch_cache: str, plugin_user_context: str, *, seen_lines: Any = None,
 ) -> Optional[str]:
     """Compose the API-bound content of the current turn's string user message.
 
@@ -143,15 +146,19 @@ def compose_user_api_content(
     content is not a string (list content takes the text-part path)."""
     if not isinstance(content, str):
         return None
-    injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)
+    injection = compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context, seen_lines=seen_lines)
     return None if injection is None else content + "\n\n" + injection
 
 
-def _with_ephemeral_context(content: Any, ext_prefetch_cache: str, plugin_user_context: str) -> Any:
+def _with_ephemeral_context(
+    content: Any, ext_prefetch_cache: str, plugin_user_context: str, *, seen_lines: Any = None,
+) -> Any:
     """``content`` with the turn's ephemeral context appended (a text part for multimodal content)."""
-    if isinstance(content, list) and (part := compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context)):
+    if isinstance(content, list) and (
+        part := compose_multimodal_context_part(ext_prefetch_cache, plugin_user_context, seen_lines=seen_lines)
+    ):
         return [*content, {"type": "text", "text": part}]
-    composed = compose_user_api_content(content, ext_prefetch_cache, plugin_user_context)
+    composed = compose_user_api_content(content, ext_prefetch_cache, plugin_user_context, seen_lines=seen_lines)
     return content if composed is None else composed
 
 
@@ -1755,8 +1762,17 @@ def build_turn_context(
 
     _bind_interrupt_scope(agent, ra)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
-    ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
+    # Keep the raw prefetch on TurnContext so mid-turn compaction (which drops earlier
+    # <memory-context> blocks) can re-filter against the rebuilt context without losing facts.
+    raw_ext_prefetch = "" if plugin_block_message else _memory_turn_start_and_prefetch(
         agent, original_user_message, turn_author, previous_user_message)
+    stamped_ext_prefetch = raw_ext_prefetch
+    if stamped_ext_prefetch:
+        canonical_prior = canonicalize_replay_history(
+            messages[:current_turn_user_idx], now=agent._current_turn_timestamp,
+        )
+        seen_recall_lines = collect_seen_recall_lines(active_system_prompt or "", canonical_prior)
+        stamped_ext_prefetch = filter_unseen_recall_context(stamped_ext_prefetch, seen_recall_lines)
 
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,
@@ -1764,7 +1780,7 @@ def build_turn_context(
     if not plugin_block_message:
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
 
-    _stamp_turn_user_row(agent, messages, current_turn_user_idx, ext_prefetch_cache, plugin_user_context,
+    _stamp_turn_user_row(agent, messages, current_turn_user_idx, stamped_ext_prefetch, plugin_user_context,
                          plugin_block_message, original_user_message, preflight_compressed=compaction.compressed)
 
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
@@ -1776,7 +1792,7 @@ def build_turn_context(
         effective_task_id=effective_task_id, turn_id=turn_id,
         current_turn_user_idx=current_turn_user_idx, should_review_memory=memory_review_due(agent),
         plugin_user_context=plugin_user_context, plugin_block_message=plugin_block_message,
-        ext_prefetch_cache=ext_prefetch_cache, preflight_compression_blocked=compaction.blocked,
+        ext_prefetch_cache=raw_ext_prefetch, preflight_compression_blocked=compaction.blocked,
         spoken_reply_note=spoken_reply_note,
     )
 
@@ -1856,7 +1872,6 @@ def build_api_messages(
     replayed verbatim."""
     from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
     from agent.conversation_loop import _clone_message_for_send
-    from agent.replay_cleanup import canonicalize_replay_history
 
     if getattr(agent, "_memory_note_superseded", False) and isinstance(plugin_user_context, str):
         plugin_user_context = without_memory_note(plugin_user_context)
@@ -1910,15 +1925,25 @@ def build_api_messages(
                 api_msg["content"] = wire_content(api_msg.get("content"), _api_content)
             else:
                 # Callers that bypass the prologue stamping: compose live.
+                _seen = (
+                    collect_seen_recall_lines(active_system_prompt or "", canonical_messages[:idx])
+                    if ext_prefetch_cache else None
+                )
                 _composed = compose_user_api_content(
-                    api_msg.get("content", ""), ext_prefetch_cache, plugin_user_context
+                    api_msg.get("content", ""), ext_prefetch_cache, plugin_user_context, seen_lines=_seen,
                 )
                 if _composed is not None and _backfill_committed_api_content(agent, msg, _composed):
                     api_msg["content"] = _composed
         elif msg is overlay:
             # No row proves this turn (a context engine rebuilt the rows): nothing durable is overridden, but the
             # turn's ephemeral context still reaches the request (wire copy only), on every iteration.
-            api_msg["content"] = _with_ephemeral_context(api_msg.get("content"), ext_prefetch_cache, plugin_user_context)
+            _seen = (
+                collect_seen_recall_lines(active_system_prompt or "", canonical_messages[:idx])
+                if ext_prefetch_cache else None
+            )
+            api_msg["content"] = _with_ephemeral_context(
+                api_msg.get("content"), ext_prefetch_cache, plugin_user_context, seen_lines=_seen,
+            )
         elif (
             isinstance(_api_content, str) and _api_content
             and msg.get("role") in ("user", "assistant")
