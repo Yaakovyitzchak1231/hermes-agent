@@ -2415,10 +2415,8 @@ class ContextCompressor(
         if max_tokens is not None:
             self.max_tokens = self._coerce_max_tokens(max_tokens)
         if runtime_changed:
-            # The aux ceiling was probed against the previous main runtime (an "auto" aux route follows the
-            # main model); the caller re-runs the feasibility probe. A same-runtime recompute (overflow-reported
-            # window, grown local window, tier cap) keeps it: the summariser did not change (#114707).
-            self._aux_context_ceiling = None
+            # Main runtime changed: drop probed aux ceiling/context so the next probe re-measures (#114707).
+            self._aux_context_ceiling = self._effective_aux_context = None
         self._base_threshold_percent, self.threshold_percent, self.threshold_tokens = self._derive_trigger(
             model, context_length, provider)
         self._apply_threshold_tokens_cap()
@@ -2557,6 +2555,7 @@ class ContextCompressor(
         self.threshold_tokens_cap = self._coerce_threshold_tokens_cap(threshold_tokens_cap)
         # Aux summariser window installed by the feasibility probe; None until it runs.
         self._aux_context_ceiling: int | None = None
+        self._effective_aux_context: int | None = None
         self.protect_first_n, self.protect_last_n = protect_first_n, protect_last_n
         # Proactive prune runs independently of the full-compression trigger. 0 = disabled.
         self.proactive_prune_tokens = int(proactive_prune_tokens or 0)
@@ -3419,10 +3418,11 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             _collect_ghosted_skill_names(turns_to_summarize) + _extract_pruned_skill_names(self._previous_summary or "")
         ))[:_MAX_PRUNED_SKILL_MARKERS]
         # Lean mode even-samples oversized input (one bounded request, never a second).
+        max_chars = self._effective_summary_input_max_chars()
         if getattr(self, "tail_mode", "lean") == "lean":
             records = self._serialize_records_for_summary(turns_to_summarize)
             slices: list = []
-            content_to_summarize, coverage = self._sample_summary_records(records, slices)
+            content_to_summarize, coverage = self._sample_summary_records(records, slices, max_chars=max_chars)
             self._record_summary_input_coverage(coverage)
             # Typed turns (#146750): user, assistant tool_calls and tool output each keep their real role.
             # Typed rows (async-delegation results, notices; not /steer) and flagged nudges are not user input.
@@ -3434,7 +3434,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             content_to_summarize = TYPED_TURNS_POINTER
         else:
             typed_turns = []
-            content_to_summarize = self._bound_summary_input(self._serialize_for_summary(turns_to_summarize))
+            content_to_summarize = self._bound_summary_input(self._serialize_for_summary(turns_to_summarize), max_chars=max_chars)
         has_user_turn = getattr(self, "_summary_has_user_turn", None)
         if has_user_turn is None:
             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)

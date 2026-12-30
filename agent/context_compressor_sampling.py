@@ -10,12 +10,53 @@ from typing import Optional, Sequence
 
 from agent.compression_marker import _elision_marker, elide_middle
 
+_DEFAULT_SUMMARY_INPUT_MAX_CHARS = 160_000
+_SUMMARY_INPUT_HARD_MAX_CHARS = 1_000_000
+_SUMMARY_INPUT_WINDOW_RATIO = 0.50
+_SUMMARY_INPUT_CHARS_PER_TOKEN = 3
+
 
 class SummaryInputSamplingMixin:
+    _SUMMARY_INPUT_MAX_CHARS: int = _DEFAULT_SUMMARY_INPUT_MAX_CHARS
+
+    def _effective_summary_input_max_chars(self) -> int:
+        """Compute the active summarizer input cap from the resolved auxiliary context window."""
+        configured_cap = getattr(self, "_SUMMARY_INPUT_MAX_CHARS", _DEFAULT_SUMMARY_INPUT_MAX_CHARS)
+        if configured_cap != _DEFAULT_SUMMARY_INPUT_MAX_CHARS:
+            return int(configured_cap)
+
+        summary_model = getattr(self, "summary_model", "") or ""
+        model = getattr(self, "model", "") or ""
+        same_as_main = not summary_model or summary_model == model
+
+        aux_window = getattr(self, "_effective_aux_context", None)
+        if not (isinstance(aux_window, int) and not isinstance(aux_window, bool) and aux_window > 0):
+            aux_window = None
+        if aux_window is None and same_as_main:
+            ctx = getattr(self, "context_length", None)
+            if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+                aux_window = ctx
+        if aux_window is None:
+            return _DEFAULT_SUMMARY_INPUT_MAX_CHARS
+
+        aux_ceiling = getattr(self, "_aux_context_ceiling", None)
+        if isinstance(aux_ceiling, int) and not isinstance(aux_ceiling, bool) and aux_ceiling > 0:
+            aux_window = min(aux_window, aux_ceiling)
+
+        usable_tokens = aux_window
+        if same_as_main:
+            max_tokens = getattr(self, "max_tokens", None)
+            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and 0 < max_tokens < aux_window:
+                usable_tokens = aux_window - max_tokens
+
+        scaled = int(usable_tokens * _SUMMARY_INPUT_WINDOW_RATIO * _SUMMARY_INPUT_CHARS_PER_TOKEN)
+        return max(_DEFAULT_SUMMARY_INPUT_MAX_CHARS, min(scaled, _SUMMARY_INPUT_HARD_MAX_CHARS))
+
     @classmethod
-    def _bound_summary_input(cls, content: str) -> str:
+    def _bound_summary_input(cls, content: str, max_chars: Optional[int] = None) -> str:
         """Cap total summarizer input, keeping head and tail and marking the omitted middle."""
-        if len(content) <= cls._SUMMARY_INPUT_MAX_CHARS:
+        cap = cls._SUMMARY_INPUT_MAX_CHARS if max_chars is None else max_chars
+        if len(content) <= cap:
             return content
 
         marker_template = (
@@ -26,7 +67,7 @@ class SummaryInputSamplingMixin:
         omitted = len(content)
         for _ in range(2):
             marker = marker_template.format(omitted=omitted)
-            remaining = max(cls._SUMMARY_INPUT_MAX_CHARS - len(marker), 0)
+            remaining = max(cap - len(marker), 0)
             head_chars = int(remaining * 0.45)
             tail_chars = remaining - head_chars
             omitted = max(len(content) - head_chars - tail_chars, 0)
@@ -49,7 +90,7 @@ class SummaryInputSamplingMixin:
 
     @classmethod
     def _sample_summary_records(
-        cls, records: Sequence[str], slices_out: Optional[list] = None,
+        cls, records: Sequence[str], slices_out: Optional[list] = None, max_chars: Optional[int] = None,
     ) -> tuple[str, dict[str, int]]:
         """Sample complete serialized records while retaining the character bound.
         ``slices_out`` receives the kept ``(start, display_records)`` runs for typed input.
@@ -73,9 +114,10 @@ class SummaryInputSamplingMixin:
         if not records:
             return "", _coverage(0, 0)
 
+        cap = cls._SUMMARY_INPUT_MAX_CHARS if max_chars is None else max_chars
         separator = "\n\n"
         total_len = input_chars + len(separator) * (len(records) - 1)
-        if total_len <= cls._SUMMARY_INPUT_MAX_CHARS:
+        if total_len <= cap:
             if slices_out is not None:
                 slices_out.append((0, list(records)))
             return separator.join(records), _coverage(input_chars, len(records))
@@ -85,7 +127,7 @@ class SummaryInputSamplingMixin:
             "\n\n...[records {first:,}-{last:,}: {elided:,} chars elided — recover via session_search]...\n\n"
         )
         marker_len = len(marker_template.format(first=len(records), last=len(records), elided=total_len))
-        budget = max(cls._SUMMARY_INPUT_MAX_CHARS - marker_len * (n - 1), 1)
+        budget = max(cap - marker_len * (n - 1), 1)
         target = max(1, budget // n)
 
         # Oversized records are bounded to slice target with explicit intra-record truncation markers
@@ -138,7 +180,6 @@ class SummaryInputSamplingMixin:
         # (5-43% of the cap unused for 8-20K records). Spend the headroom on whole neighbouring
         # records, round-robin one record per slice per round so every region keeps an even share
         # (the newest slice grows backward, older slices grow forward) — never past cap.
-        cap = cls._SUMMARY_INPUT_MAX_CHARS
         rendered_len = len(_render(selected))
         grew = True
         while grew:

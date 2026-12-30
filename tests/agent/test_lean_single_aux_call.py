@@ -140,7 +140,7 @@ class TestLeanSingleAuxiliaryCall:
         assert mock_call.call_count == 1
         prompt = "\n".join(m["content"] for m in mock_call.call_args.kwargs["messages"])
         # Bounded input with explicit elision markers, not a second request.
-        assert len(prompt) <= c._SUMMARY_INPUT_MAX_CHARS + 20_000
+        assert len(prompt) <= c._effective_summary_input_max_chars() + 20_000
         assert "chars elided" in prompt
 
 
