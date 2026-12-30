@@ -4,9 +4,12 @@ Providers archive whatever they are handed, so a key echoed into tool output use
 provider's store. Asserts on absence of the secret, never on a mask format.
 """
 import json
+import threading
+import time
 
 import pytest
 
+import agent.memory_manager as mm
 from agent.memory_manager import MemoryManager
 from agent.memory_provider import MemoryProvider
 
@@ -136,3 +139,175 @@ def test_provider_tool_url_argument_reaches_the_provider_unmasked():
     for url in urls:
         mgr.handle_tool_call("rec_tool", {"url": url})
     assert provider.seen == [{"url": url} for url in urls]
+
+
+def test_sync_all_does_not_run_redaction_on_calling_thread(monkeypatch):
+    """sync_all must hand off immediately and run _redact_for_provider on the write worker thread."""
+    caller_thread = threading.current_thread().ident
+    redaction_threads: list[int | None] = []
+    real_redact = mm._redact_for_provider
+
+    def _tracking_redact(*values, **kwargs):
+        redaction_threads.append(threading.current_thread().ident)
+        return real_redact(*values, **kwargs)
+
+    monkeypatch.setattr(mm, "_redact_for_provider", _tracking_redact)
+    mgr, provider = _manager()
+    try:
+        mgr.sync_all(f"user {_LEAK}", f"assistant {_LEAK}", session_id="s-offthread", messages=_transcript())
+        assert mgr.flush_pending(timeout=5.0)
+        assert redaction_threads
+        assert all(tid != caller_thread for tid in redaction_threads)
+        assert _SECRET not in repr(provider.seen)
+    finally:
+        mgr.shutdown_all()
+
+
+def test_incremental_redaction_scrubs_and_clones_each_message_once_and_preserves_learned_secrets(monkeypatch):
+    """Across T append-only turns, _scrub and container cloning must run once per new message
+    (O(T) scrubs and clones rather than O(T^2)), while secrets learned on turn 1 remain masked
+    if repeated bare on later turns."""
+    scrub_calls = 0
+    clone_calls = 0
+    real_scrub = mm._scrub
+    real_clone = mm._clone_containers
+
+    def _counting_scrub(text: str, *, urls: bool = True) -> str:
+        nonlocal scrub_calls
+        scrub_calls += 1
+        return real_scrub(text, urls=urls)
+
+    def _counting_clone(value):
+        nonlocal clone_calls
+        if isinstance(value, dict):
+            clone_calls += 1
+        return real_clone(value)
+
+    monkeypatch.setattr(mm, "_scrub", _counting_scrub)
+    monkeypatch.setattr(mm, "_clone_containers", _counting_clone)
+    key = "Ab8RN6Jx2kq9Zs0VwT4yLm3PbQe7HcUfGdA1nX5oIr"
+    tool = json.dumps({"output": json.dumps({"embedding": {"api_key": key}, "model": "gemini"})})
+
+    mgr, provider = _manager()
+    try:
+        transcript: list[dict] = []
+        turns = 20
+        for t in range(turns):
+            if t == 0:
+                transcript.append({"role": "user", "content": "show config"})
+                transcript.append({"role": "tool", "content": tool})
+                transcript.append({"role": "assistant", "content": f"Your key is {key}."})
+                mgr.sync_all("show config", f"Your key is {key}.", session_id="s-lin", messages=transcript)
+            else:
+                transcript.append({"role": "user", "content": f"turn {t} prompt"})
+                transcript.append({"role": "assistant", "content": f"turn {t} repeats {key}"})
+                mgr.sync_all(f"turn {t} prompt", f"turn {t} repeats {key}", session_id="s-lin", messages=transcript)
+            assert mgr.flush_pending(timeout=5.0)
+
+        # Each turn has 2-3 new messages + user + assistant strings (at most ~5-8 _scrub calls/turn).
+        # Quadratic rescanning over 20 turns (41 messages) would exceed 400+ _scrub calls.
+        assert scrub_calls < turns * 12, f"Expected linear _scrub count, got {scrub_calls}"
+        # Each message is cloned once when first cached (not re-cloned on subsequent turns).
+        assert clone_calls == len(transcript), f"Expected 1 clone per message ({len(transcript)}), got {clone_calls}"
+        assert len(provider.seen) == turns
+        assert key not in repr(provider.seen)
+        # Final turn received the complete redacted transcript of all messages.
+        assert len(provider.seen[-1][2]) == len(transcript)
+    finally:
+        mgr.shutdown_all()
+
+
+def test_in_place_summary_rewrite_is_detected_and_rescrubbed(monkeypatch):
+    """Mutating an already-submitted message dict in place (e.g. _defrag_rolling_summary
+    rewriting a rolling summary's content) must be detected, re-scrubbed, and forwarded
+    with updated text without re-scrubbing untouched rows or aliasing the cached prefix."""
+    scrubbed_texts: list[str] = []
+    real_scrub = mm._scrub
+
+    def _recording_scrub(text: str, *, urls: bool = True) -> str:
+        scrubbed_texts.append(text)
+        return real_scrub(text, urls=urls)
+
+    monkeypatch.setattr(mm, "_scrub", _recording_scrub)
+    mgr, provider = _manager()
+    try:
+        summary_msg = {"role": "user", "content": "Rolling summary v1", "_db_persisted": True}
+        untouched_msg = {"role": "assistant", "content": "untouched reply"}
+        transcript = [summary_msg, untouched_msg]
+
+        mgr.sync_all("turn 1", "ok 1", session_id="s-defrag", messages=transcript)
+        assert mgr.flush_pending(timeout=5.0)
+        first_delivered_summary = provider.seen[0][2][0]
+        assert first_delivered_summary["content"] == "Rolling summary v1"
+
+        # Mutate the existing summary dict in place (same dict identity, as _defrag_rolling_summary does).
+        summary_msg["content"] = f"Rolling summary v2 with {_LEAK}"
+        summary_msg.pop("_db_persisted", None)
+        # Cached/delivered copy from turn 1 must not alias the mutated live dict.
+        assert first_delivered_summary["content"] == "Rolling summary v1"
+
+        scrubbed_texts.clear()
+        transcript.append({"role": "user", "content": "turn 2"})
+        mgr.sync_all("turn 2", "ok 2", session_id="s-defrag", messages=transcript)
+        assert mgr.flush_pending(timeout=5.0)
+
+        second_messages = provider.seen[1][2]
+        assert "Rolling summary v2" in second_messages[0]["content"]
+        assert _SECRET not in repr(second_messages)
+        assert "opaque0123456789abcdef" not in repr(second_messages)
+        # Untouched subsequent message was not re-scrubbed.
+        assert "untouched reply" not in scrubbed_texts
+    finally:
+        mgr.shutdown_all()
+
+
+def test_secret_learned_during_messages_none_masks_cached_prefix():
+    """A secret learned on a messages=None sync_all call must still be masked in
+    already-cached transcript prefix rows on subsequent sync_all(..., messages=...) calls."""
+    key = "Ab8RN6Jx2kq9Zs0VwT4yLm3PbQe7HcUfGdA1nX5oIr"
+    mgr, provider = _manager()
+    try:
+        # Turn 1: bare opaque key in tool output — cannot be recognized bare yet.
+        transcript = [{"role": "tool", "content": f"raw output: {key}"}]
+        mgr.sync_all("check output", "done", session_id="s-none-learn", messages=transcript)
+        assert mgr.flush_pending(timeout=5.0)
+
+        # Turn 2: sync_all called without messages, where the key appears in a recognizable URL query.
+        mgr.sync_all("fetch url", f"fetched https://x.example/y?api_key={key}&page=1", session_id="s-none-learn")
+        assert mgr.flush_pending(timeout=5.0)
+        assert key not in repr(provider.seen[1])
+
+        # Turn 3: subsequent sync_all with messages must mask the cached turn-1 row too.
+        transcript.append({"role": "user", "content": "next turn"})
+        mgr.sync_all("next turn", "ok", session_id="s-none-learn", messages=transcript)
+        assert mgr.flush_pending(timeout=5.0)
+        assert key not in repr(provider.seen[2]), "Secret learned on messages=None call leaked in cached prefix"
+        assert len(provider.seen[2][2]) == 2
+    finally:
+        mgr.shutdown_all()
+
+
+def test_shutdown_all_does_not_block_when_redaction_lock_is_held():
+    """shutdown_all must stay bounded and never block indefinitely on _redaction_lock if
+    an abandoned write worker is still redacting past the drain deadline."""
+    mgr, _provider = _manager()
+    held = threading.Event()
+    release = threading.Event()
+
+    def _hold_lock() -> None:
+        with mgr._redaction_lock:
+            held.set()
+            release.wait(timeout=5.0)
+
+    holder = threading.Thread(target=_hold_lock, daemon=True)
+    holder.start()
+    assert held.wait(timeout=2.0)
+    try:
+        start = time.monotonic()
+        mgr.shutdown_all()
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.0, f"shutdown_all blocked on _redaction_lock for {elapsed:.2f}s"
+        assert mgr._redaction_state == {}
+    finally:
+        release.set()
+        holder.join(timeout=2.0)

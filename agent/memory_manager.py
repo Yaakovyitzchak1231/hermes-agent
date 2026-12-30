@@ -13,7 +13,7 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
@@ -102,7 +102,55 @@ def _scrub(text: str, *, urls: bool = True) -> str:
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 
 
-def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
+def _mask_learned_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
+    """Apply a compiled learned-token regex across nested dicts/lists/tuples without mutating inputs."""
+    if isinstance(value, str):
+        if not value or value.startswith("data:"):
+            return value
+        return pattern.sub("[redacted]", value) if pattern.search(value) else value
+    if isinstance(value, dict):
+        out = {k: _mask_learned_tokens(v, pattern) for k, v in value.items()}
+        return value if all(out[k] is value[k] for k in value) else out
+    if isinstance(value, (list, tuple)):
+        items = [_mask_learned_tokens(v, pattern) for v in value]
+        if all(new is old for new, old in zip(items, value)):
+            return value
+        return tuple(items) if isinstance(value, tuple) else items
+    return value
+
+
+def _compile_learned_pattern(tokens: set[str]) -> re.Pattern[str]:
+    return re.compile("|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True)))
+
+
+_IMMUTABLE_SCALARS = (str, bytes, int, float, bool, type(None))
+
+
+def _freeze_for_change_check(value: Any) -> Any:
+    """Build an immutable structural snapshot to detect in-place mutations of cached messages."""
+    if isinstance(value, _IMMUTABLE_SCALARS):
+        return value
+    if isinstance(value, dict):
+        return (dict, tuple((k, _freeze_for_change_check(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return (list, tuple(_freeze_for_change_check(v) for v in value))
+    if isinstance(value, tuple):
+        return (tuple, tuple(_freeze_for_change_check(v) for v in value))
+    return (type(value), id(value))
+
+
+def _clone_containers(value: Any) -> Any:
+    """Clone mutable containers (dict/list) so cached redacted rows never alias caller objects."""
+    if isinstance(value, dict):
+        return {k: _clone_containers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_containers(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_containers(v) for v in value)
+    return value
+
+
+def _redact_for_provider(*values: Any, urls: bool = True, learned: Optional[set[str]] = None) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
     Providers archive whatever they are handed (#115104), so each manager fan-out (turn sync, recall
@@ -113,7 +161,7 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
     model repeats it bare in prose. Never mutates the caller's objects: unchanged values come back as-is,
     changed containers as shallow copies. One value in → one value out; several → a tuple.
     """
-    learned: set = set()
+    active_learned: set[str] = set() if learned is None else learned
 
     def walk(value: Any, fix) -> Any:
         if isinstance(value, str):
@@ -131,13 +179,13 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
     def scrub(text: str) -> str:
         out = _scrub(text, urls=urls)
         if out != text:
-            learned.update(set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(out)))
+            active_learned.update(set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(out)))
         return out
 
     scrubbed = [walk(v, scrub) for v in values]
-    if learned:
-        pattern = re.compile("|".join(re.escape(t) for t in sorted(learned, key=len, reverse=True)))
-        scrubbed = [walk(v, lambda t: pattern.sub("[redacted]", t) if pattern.search(t) else t) for v in scrubbed]
+    if active_learned:
+        pattern = _compile_learned_pattern(active_learned)
+        scrubbed = [_mask_learned_tokens(v, pattern) for v in scrubbed]
     return scrubbed[0] if len(scrubbed) == 1 else tuple(scrubbed)
 
 
@@ -212,8 +260,11 @@ class MemoryManager:
     # External prefetch threads (#134392) and background sync_turn / queue_prefetch calls. The home is
     # part of the key because one gateway process can serve several profiles, each with its own config
     # and credentials for a same-named provider: one profile's hung backend must not silence another's.
+    # Writes and background prefetches have separate gates so a stalled retain never silences prefetches.
     _PREFETCH_GATE = _StuckCallGate()
-    _BACKGROUND_GATE = _StuckCallGate()
+    _WRITE_GATE = _StuckCallGate()
+    _BACKGROUND_PREFETCH_GATE = _StuckCallGate()
+    _BACKGROUND_GATE = _WRITE_GATE  # backwards-compatible alias for the write gate
 
     def __init__(self, *, external_prefetch_timeout: Optional[float] = None) -> None:
         self._providers: list[MemoryProvider] = []
@@ -227,10 +278,16 @@ class MemoryManager:
         self._external_prefetch_timeout = timeout
         # Captured at build time, inside the profile scope the agent is built for.
         self._home_key = hermes_home_key()
-        # Single-worker background executor for end-of-turn sync/prefetch, created lazily so
-        # the builtin-only path spawns no threads; one worker serializes a provider's writes.
-        self._sync_executor: Optional[ThreadPoolExecutor] = None
+        # Separate single-worker background executors for writes (sync_all, session boundaries)
+        # and background prefetches (queue_prefetch_all), created lazily so the builtin-only path
+        # spawns no threads. Isolating them prevents a slow retain from stalling prefetches while
+        # preserving strict FIFO ordering on the write worker.
+        self._write_executor: Optional[ThreadPoolExecutor] = None
+        self._prefetch_executor: Optional[ThreadPoolExecutor] = None
         self._sync_executor_lock = threading.Lock()
+        # Per-session incremental redaction state (structural snapshots, isolated redacted prefix, learned secrets).
+        self._redaction_state: dict[str, dict[str, Any]] = {}
+        self._redaction_lock = threading.Lock()
         # Futures by durability class ("write" / "prefetch") so shutdown can drain FIFO
         # within a bound, then report exactly what it abandoned.
         self._background_futures: dict[Future, str] = {}
@@ -454,7 +511,9 @@ class MemoryManager:
         clean_query = _redact_for_provider(clean_query)
         self._submit_background(lambda: self._each_provider(
             "queue_prefetch failed (non-fatal)",
-            lambda p: self._call_unless_stalled(p, lambda: p.queue_prefetch(clean_query, session_id=session_id)),
+            lambda p: self._call_unless_stalled(
+                p, lambda: p.queue_prefetch(clean_query, session_id=session_id), kind="prefetch"
+            ),
             providers=providers,
         ), kind="prefetch")
 
@@ -464,18 +523,97 @@ class MemoryManager:
         params = _signature_params(provider.sync_turn)
         return params is None or _has_var_kwargs(params) or keyword in params
 
+    def _redact_turn_incremental(
+        self,
+        session_id: str,
+        user_content: str,
+        assistant_content: str,
+        messages: Optional[list[dict[str, Any]]],
+    ) -> tuple[str, str, Optional[list[dict[str, Any]]]]:
+        """Redact turn strings and only newly appended or mutated messages for ``session_id``.
+
+        Runs on the background write worker so the main agent thread never scans the transcript.
+        Tracks per-session structural snapshots, isolated redacted copies, and learned secret
+        tokens (including which tokens have already been applied to the cached prefix) so
+        ``_scrub`` and container copies scale linearly in new/edited messages while preserving
+        full-transcript egress redaction invariants across turns and in-place edits.
+        """
+        with self._redaction_lock:
+            state = self._redaction_state.setdefault(
+                session_id,
+                {"raw_sigs": [], "redacted_prefix": [], "learned": set(), "prefix_learned": set()},
+            )
+            learned: set[str] = state["learned"]
+            prefix_learned: set[str] = state["prefix_learned"]
+            if messages is None:
+                clean_user, clean_assistant = _redact_for_provider(
+                    user_content, assistant_content, learned=learned
+                )
+                return clean_user, clean_assistant, None
+
+            raw_sigs: list[Any] = state["raw_sigs"]
+            redacted_prefix: list[Any] = state["redacted_prefix"]
+            n_messages = len(messages)
+            n_cached = len(raw_sigs)
+
+            if n_messages < n_cached:
+                del raw_sigs[n_messages:]
+                del redacted_prefix[n_messages:]
+                n_cached = n_messages
+
+            changed_indices: list[int] = []
+            changed_sigs: list[Any] = []
+            changed_messages: list[Any] = []
+            for idx in range(n_messages):
+                msg = messages[idx]
+                sig = _freeze_for_change_check(msg)
+                if idx >= n_cached or sig != raw_sigs[idx]:
+                    changed_indices.append(idx)
+                    changed_sigs.append(sig)
+                    changed_messages.append(msg)
+
+            if changed_messages:
+                clean_user, clean_assistant, redacted_changed = _redact_for_provider(
+                    user_content, assistant_content, changed_messages, learned=learned
+                )
+            else:
+                clean_user, clean_assistant = _redact_for_provider(
+                    user_content, assistant_content, learned=learned
+                )
+                redacted_changed = []
+
+            unapplied_learned = learned - prefix_learned
+            if unapplied_learned and n_cached:
+                changed_set = set(changed_indices)
+                pattern = _compile_learned_pattern(unapplied_learned)
+                for idx in range(n_cached):
+                    if idx not in changed_set:
+                        redacted_prefix[idx] = _mask_learned_tokens(redacted_prefix[idx], pattern)
+            prefix_learned.update(learned)
+
+            for idx, sig, redacted_msg in zip(changed_indices, changed_sigs, redacted_changed):
+                isolated = _clone_containers(redacted_msg)
+                if idx < len(raw_sigs):
+                    raw_sigs[idx] = sig
+                    redacted_prefix[idx] = isolated
+                else:
+                    raw_sigs.append(sig)
+                    redacted_prefix.append(isolated)
+
+            return clean_user, clean_assistant, list(redacted_prefix)
+
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None) -> None:
-        """Sync a completed turn to all providers on the background worker.
+        """Sync a completed turn to all providers on the background write worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
-        open after the user saw the response. The single worker also serializes writes (turn N before N+1).
+        open after the user saw the response. The single write worker also serializes writes (turn N before N+1).
         ``turn_author`` reaches only providers whose ``sync_turn`` accepts it.
 
         Everything forwarded is provider egress: turn strings AND the ``messages`` transcript slice
-        (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
-        verbatim in a provider's store (#115104).
+        (tool outputs included) go through incremental ``_redact_for_provider`` on the write worker
+        so secrets are never archived verbatim in a provider's store (#115104).
         """
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
@@ -483,38 +621,52 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn"):
             return
-        clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
-            clean_user_content, assistant_content, messages)
-        optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
+        messages_snapshot = list(messages) if messages is not None else None
 
-        def _sync(provider: MemoryProvider) -> None:
-            kwargs: dict[str, Any] = {"session_id": session_id}
-            for keyword, value in optional_kwargs.items():
-                if value is not None and self._provider_sync_accepts(provider, keyword):
-                    kwargs[keyword] = value
-            self._call_unless_stalled(
-                provider, lambda: provider.sync_turn(clean_user_content, assistant_content, **kwargs))
+        def _run_sync() -> None:
+            redacted_user, redacted_assistant, redacted_messages = self._redact_turn_incremental(
+                session_id, clean_user_content, assistant_content, messages_snapshot
+            )
+            optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
 
-        self._submit_background(
-            lambda: self._each_provider("sync_turn failed", _sync, level=logging.WARNING, providers=providers)
-        )
+            def _sync(provider: MemoryProvider) -> None:
+                kwargs: dict[str, Any] = {"session_id": session_id}
+                for keyword, value in optional_kwargs.items():
+                    if value is not None and self._provider_sync_accepts(provider, keyword):
+                        kwargs[keyword] = value
+                self._call_unless_stalled(
+                    provider,
+                    lambda: provider.sync_turn(redacted_user, redacted_assistant, **kwargs),
+                    kind="write",
+                )
 
-    def _submit_background(self, fn, *, kind: str = "write") -> None:
-        """Queue ``fn`` on the serialized worker (created lazily; None once shutting down) and track its
-        durability class. Runs under the caller's contextvars (``ctx_bound``). If the executor is
-        unavailable outside shutdown, run inline — the historical fail-safe."""
-        fn = ctx_bound(in_owner_home(self._bound_scope, fn))
-        executor = None if self._shutting_down else self._sync_executor
+            self._each_provider("sync_turn failed", _sync, level=logging.WARNING, providers=providers)
+
+        self._submit_background(_run_sync, kind="write")
+
+    def _get_or_create_executor(self, kind: str) -> Optional[ThreadPoolExecutor]:
+        """Return the lazily created single-worker executor for ``kind`` ('write' or 'prefetch')."""
+        attr = "_prefetch_executor" if kind == "prefetch" else "_write_executor"
+        prefix = "mem-sync-prefetch" if kind == "prefetch" else "mem-sync-write"
+        executor = None if self._shutting_down else getattr(self, attr)
         if executor is None and not self._shutting_down:
             with self._sync_executor_lock:
-                if self._sync_executor is None and not self._shutting_down:
+                if getattr(self, attr) is None and not self._shutting_down:
                     try:
                         # Daemon workers: a wedged provider must never block interpreter exit.
                         from agent.daemon_pool import DaemonThreadPoolExecutor
-                        self._sync_executor = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-sync")
+                        setattr(self, attr, DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix=prefix))
                     except Exception as e:  # pragma: no cover - resource exhaustion
-                        logger.warning("Failed to create memory sync executor: %s", e)
-                executor = self._sync_executor
+                        logger.warning("Failed to create memory %s executor: %s", kind, e, exc_info=True)
+                executor = getattr(self, attr)
+        return executor
+
+    def _submit_background(self, fn, *, kind: str = "write") -> None:
+        """Queue ``fn`` on the serialized worker for ``kind`` (created lazily; None once shutting down)
+        and track its durability class. Runs under the caller's contextvars (``ctx_bound``). If the
+        executor is unavailable outside shutdown, run inline — the historical fail-safe."""
+        fn = ctx_bound(in_owner_home(self._bound_scope, fn))
+        executor = self._get_or_create_executor(kind)
         future = None
         try:
             # Submit+track atomically with the shutdown snapshot. The callback is attached
@@ -538,23 +690,26 @@ class MemoryManager:
         except Exception as e:  # pragma: no cover - fn guards internally
             logger.debug("Inline memory background task failed: %s", e)
 
-    def _call_unless_stalled(self, provider: MemoryProvider, call: Callable[[], Any]) -> None:
-        """Run a background provider call unless _BACKGROUND_GATE skips it (the provider has stuck calls);
-        skipping costs that turn's write/prefetch but stops a wedged backend from pinning one more
-        thread per fresh manager. The builtin provider is never gated."""
+    def _call_unless_stalled(
+        self, provider: MemoryProvider, call: Callable[[], Any], *, kind: str = "write"
+    ) -> None:
+        """Run a background provider call unless its gate skips it (the provider has stuck calls);
+        writes and prefetches use separate gates so a stalled retain never silences prefetches.
+        The builtin provider is never gated."""
         if provider.name == "builtin":
             call()
             return
+        gate = self._BACKGROUND_PREFETCH_GATE if kind == "prefetch" else self._WRITE_GATE
         key = self._registry_key(provider)
         token = object()
-        skipped = self._BACKGROUND_GATE.enter(key, token, _BACKGROUND_CALL_STALL_S)
+        skipped = gate.enter(key, token, _BACKGROUND_CALL_STALL_S)
         if skipped:
             stuck, in_flight, skips = skipped
             if skips == 1 or skips % 100 == 0:
                 logger.warning(
                     "Memory provider '%s' has %d background calls stuck for over %.0fs (%d in flight); "
-                    "skipping its sync/prefetch until it recovers (%d skipped)", provider.name, stuck,
-                    _BACKGROUND_CALL_STALL_S, in_flight, skips,
+                    "skipping its %s until it recovers (%d skipped)", provider.name, stuck,
+                    _BACKGROUND_CALL_STALL_S, in_flight, kind, skips,
                 )
             return
         ok = False
@@ -562,7 +717,7 @@ class MemoryManager:
             call()
             ok = True
         finally:
-            self._BACKGROUND_GATE.leave(key, token, ok=ok)
+            gate.leave(key, token, ok=ok)
 
     def _registry_key(self, provider: MemoryProvider) -> tuple[str, str]:
         """Process-wide registry key: the home the providers were bound to (``initialize_all``, which may
@@ -574,15 +729,26 @@ class MemoryManager:
             self._background_futures.pop(future, None)
 
     def flush_pending(self, timeout: Optional[float] = None) -> bool:
-        """Block until queued sync/prefetch work has drained (False on timeout).
-        With a single worker, a sentinel task completing proves every earlier task ran."""
-        executor = self._sync_executor
-        if executor is None:
+        """Block until queued sync/prefetch work has drained on both executors (False on timeout).
+        With one worker per executor, a sentinel task completing on each proves every earlier task ran."""
+        executors = [e for e in (self._write_executor, self._prefetch_executor) if e is not None]
+        if not executors:
             return True
-        try:
-            executor.submit(lambda: None).result(timeout=timeout)
-        except Exception as e:
-            return isinstance(e, RuntimeError)  # executor already shut down — nothing pending
+        futures: list[Future] = []
+        for executor in executors:
+            try:
+                futures.append(executor.submit(lambda: None))
+            except RuntimeError:
+                pass  # executor already shut down — nothing pending
+        if not futures:
+            return True
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for future in futures:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                future.result(timeout=remaining)
+            except (TimeoutError, CancelledError, RuntimeError):
+                return False
         return True
 
     def get_all_tool_schemas(self) -> list[dict[str, Any]]:
@@ -696,7 +862,7 @@ class MemoryManager:
             except Exception as e:  # pragma: no cover
                 logger.warning("Session-boundary switch failed: %s", e)
 
-        self._submit_background(_run)
+        self._submit_background(_run, kind="write")
 
     def on_session_switch(self, new_session_id: str, *, parent_session_id: str = "", reset: bool = False,
                           rewound: bool = False, **kwargs) -> None:
@@ -705,6 +871,14 @@ class MemoryManager:
         (``/undo``): same id, truncated transcript."""
         if not new_session_id or not self._owner_allows("on_session_switch"):
             return
+        with self._redaction_lock:
+            # Drop stale session redaction caches; on rewind keep learned secrets for safety.
+            for sid in [k for k in self._redaction_state if k != new_session_id]:
+                self._redaction_state.pop(sid, None)
+            if reset and new_session_id in self._redaction_state:
+                self._redaction_state[new_session_id]["raw_sigs"] = []
+                self._redaction_state[new_session_id]["redacted_prefix"] = []
+                self._redaction_state[new_session_id]["prefix_learned"] = set()
         if self._history is not None:
             self._history.session_id = new_session_id
         if rewound:  # forward only when set so it never pollutes providers' **kwargs
@@ -907,8 +1081,17 @@ class MemoryManager:
             self.shutdown_all()
 
     def shutdown_all(self) -> None:
-        """Drain the background executor (bounded), then shut providers down in reverse order."""
+        """Drain the background executors (bounded), then shut providers down in reverse order."""
         self._drain_sync_executor()
+        if self._redaction_lock.acquire(blocking=False):
+            try:
+                self._redaction_state.clear()
+            finally:
+                self._redaction_lock.release()
+        else:
+            # An abandoned daemon write task still holds _redaction_lock past the drain deadline;
+            # detach the dict reference so shutdown stays bounded while the worker finishes on its old dict.
+            self._redaction_state = {}
         if self._history is not None:
             self._history.session_id = ""
             self._history = None
@@ -922,23 +1105,25 @@ class MemoryManager:
             return dict(self._shutdown_drain_state)
 
     def _drain_sync_executor(self) -> None:
-        """Give queued FIFO work a bounded chance, then abandon explicitly."""
+        """Give queued FIFO work on both write and prefetch executors a bounded chance, then abandon explicitly."""
         with self._sync_executor_lock:
             self._shutting_down = True
-            executor = self._sync_executor
-            self._sync_executor = None
+            executors = [e for e in (self._write_executor, self._prefetch_executor) if e is not None]
+            self._write_executor = None
+            self._prefetch_executor = None
             tracked = dict(self._background_futures)
             self._shutdown_drain_state = {
-                "status": "draining" if executor is not None else "drained",
+                "status": "draining" if executors else "drained",
                 "abandoned_writes": 0, "abandoned_prefetches": 0,
                 "active_tasks": sum(not future.done() for future in tracked),
             }
-        if executor is None:
+        if not executors:
             return
 
         # shutdown(wait=False) closes submission without touching the FIFO; waiting on the
-        # tracked futures lets the worker run every queued task in order up to the deadline.
-        executor.shutdown(wait=False, cancel_futures=False)
+        # tracked futures lets the workers run every queued task in order up to the deadline.
+        for executor in executors:
+            executor.shutdown(wait=False, cancel_futures=False)
         _, pending = wait(tuple(tracked), timeout=_SYNC_DRAIN_TIMEOUT_S)
         cancelled = [tracked[future] for future in pending if future.cancel()]
         active_tasks = len(pending) - len(cancelled)

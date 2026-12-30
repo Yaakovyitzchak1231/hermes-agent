@@ -53,11 +53,13 @@ class _HangingProvider(MemoryProvider):
 
 
 _GATE = MemoryManager._BACKGROUND_GATE
+_PREFETCH_BG_GATE = MemoryManager._BACKGROUND_PREFETCH_GATE
 
 
 def _clear_gate():
-    for state in (_GATE.calls, _GATE.last_ok, _GATE.probe_at, _GATE.skips):
-        state.clear()
+    for gate in (_GATE, _PREFETCH_BG_GATE):
+        for state in (gate.calls, gate.last_ok, gate.probe_at, gate.skips):
+            state.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -110,7 +112,9 @@ def test_sustained_wedge_pins_at_most_max_stuck_threads():
 
     key = hung[0][0]._registry_key(hung[0][1])
     try:
-        assert _GATE.skips[key] == 10
+        # Writes are gated after _MAX_STUCK_CALLS; background prefetches use their own gate and are not skipped.
+        assert _GATE.skips[key] == 5
+        assert key not in _PREFETCH_BG_GATE.skips
         assert len(_GATE.calls[key]) == mm._MAX_STUCK_CALLS
         # Idle workers of shut-down executors exit asynchronously.
         wait_until(lambda: len(_mem_sync_threads()) <= before, timeout=5, what="idle mem-sync workers to exit")
@@ -275,3 +279,30 @@ def test_slow_call_below_threshold_is_not_skipped(monkeypatch):
         provider.release.set()
     for m in (first, second):
         m.shutdown_all()
+
+
+def test_stalled_writes_do_not_delay_or_skip_background_prefetches():
+    """A blocked sync_turn on _write_executor (even enough to trip _WRITE_GATE) must not
+    delay or skip queue_prefetch_all on _prefetch_executor."""
+    hung = [_hang_one_call() for _ in range(mm._MAX_STUCK_CALLS)]
+    prefetch_done = threading.Event()
+
+    class _PrefetchProvider(_HangingProvider):
+        def queue_prefetch(self, query, *, session_id: str = "") -> None:
+            super().queue_prefetch(query, session_id=session_id)
+            prefetch_done.set()
+
+    # Use a manager whose own write worker is ALSO blocked by a hung sync_turn.
+    provider = _PrefetchProvider()
+    mgr = _manager(provider)
+    try:
+        mgr.queue_prefetch_all("warm next turn", session_id="s1")
+        assert prefetch_done.wait(5), "queue_prefetch_all was delayed or skipped by stalled writes"
+        assert provider.prefetch_calls == 1
+    finally:
+        provider.release.set()
+        for _, p in hung:
+            p.release.set()
+    for m, _ in hung:
+        m.shutdown_all()
+    mgr.shutdown_all()

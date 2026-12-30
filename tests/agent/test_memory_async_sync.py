@@ -166,3 +166,36 @@ def test_shutdown_timeout_abandons_queued_write_with_state_and_log(monkeypatch, 
     assert "queued" not in calls
     assert "abandoning 1 queued memory write" in caplog.text
     release.set()
+
+
+def test_blocked_write_executor_does_not_delay_prefetch_executor():
+    """queue_prefetch_all runs on _prefetch_executor and completes while _write_executor is blocked."""
+    write_started = threading.Event()
+    write_release = threading.Event()
+    prefetch_done = threading.Event()
+
+    class _SplitProvider(_SlowProvider):
+        def sync_turn(self, user_content, assistant_content, *, session_id="", messages=None):
+            write_started.set()
+            assert write_release.wait(timeout=5)
+            self.sync_done = True
+
+        def queue_prefetch(self, query, *, session_id=""):
+            self.prefetch_done = True
+            prefetch_done.set()
+
+    mgr = MemoryManager()
+    p = _SplitProvider(delay=0)
+    mgr.add_provider(p)
+    try:
+        mgr.sync_all("blocked-turn", "reply", session_id="s1")
+        assert write_started.wait(timeout=2)
+        mgr.queue_prefetch_all("next-query", session_id="s1")
+        assert prefetch_done.wait(timeout=2), "prefetch was blocked by _write_executor"
+        assert p.prefetch_done is True
+        assert p.sync_done is False
+    finally:
+        write_release.set()
+    assert mgr.flush_pending(timeout=5) is True
+    assert p.sync_done is True
+    mgr.shutdown_all()
