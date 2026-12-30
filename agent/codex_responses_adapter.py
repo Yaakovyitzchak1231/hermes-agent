@@ -855,7 +855,7 @@ def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
     current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
-    client_video_read: bool = False,
+    client_video_read: bool = False, context_length: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -1000,7 +1000,7 @@ def _chat_messages_to_responses_input(
     if not native_compaction_eligible:
         return items
     from agent.native_compaction import prune_pre_checkpoint_items
-    return prune_pre_checkpoint_items(items, item_sources=item_sources)
+    return prune_pre_checkpoint_items(items, item_sources=item_sources, context_length=context_length)
 
 
 class ResponsesRouteFlags(NamedTuple):
@@ -1040,6 +1040,7 @@ class NativeReplayRoute(NamedTuple):
     replay_encrypted_reasoning: bool
     current_issuer_kind: str
     current_issuer_model: Optional[str]
+    context_length: Optional[int] = None
 
 
 def native_replay_route(agent: Any) -> Optional[NativeReplayRoute]:
@@ -1053,12 +1054,16 @@ def native_replay_route(agent: Any) -> Optional[NativeReplayRoute]:
         return None
     # The wire model may be rewritten per request (fast mode); provenance must match what the transport stamps.
     effective_model = effective_request_overrides(agent).get("model", getattr(agent, "model", None))
+    compressor = getattr(agent, "context_compressor", None)
+    raw_ctx = getattr(compressor, "_resolved_context_length", None) or getattr(agent, "context_length", None)
+    context_length = raw_ctx if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else None
     return NativeReplayRoute(
         is_xai_responses=route["is_xai_responses"],
         drop_replay_item_ids=not route["endpoint"].replay_item_ids,
         replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
         current_issuer_kind=_classify_responses_issuer(base_url=getattr(agent, "base_url", None), **route),
         current_issuer_model=_wire_model_identity(effective_model),
+        context_length=context_length,
     )
 
 

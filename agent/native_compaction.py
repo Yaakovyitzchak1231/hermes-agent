@@ -189,6 +189,9 @@ def native_compaction_context_management(agent: Any, *, is_codex_backend: bool, 
 # compaction boundary (mirrors Codex CLI's RETAINED_MESSAGE_TOKEN_BUDGET).
 RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000
 RETAINED_SUMMARY_TOKEN_BUDGET = 32_000
+# Proportional caps when context_length is known (at 256K, 25% = 64K user and 12.5% = 32K summary).
+RETAINED_USER_CONTEXT_FRACTION = 0.25
+RETAINED_SUMMARY_CONTEXT_FRACTION = 0.125
 
 
 def _approx_tokens(text: str) -> int:
@@ -300,6 +303,7 @@ def prune_pre_checkpoint_items(
     retained_user_token_budget: int = RETAINED_USER_MESSAGE_TOKEN_BUDGET,
     retained_summary_token_budget: int = RETAINED_SUMMARY_TOKEN_BUDGET,
     enable_summary_retention: bool = True, item_sources: Optional[list[Any]] = None,
+    context_length: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Restructure Responses input around the newest compaction checkpoint.
 
@@ -350,8 +354,14 @@ def prune_pre_checkpoint_items(
     brief = _delegated_brief(pre, pre_sources)
 
     retained_reversed: list[dict[str, Any]] = []
+    ctx = _positive_int(context_length)
     user_remaining = max(0, int(retained_user_token_budget))
     summary_remaining = max(0, int(retained_summary_token_budget))
+    if ctx is not None:
+        user_remaining = min(user_remaining, RETAINED_USER_MESSAGE_TOKEN_BUDGET, int(ctx * RETAINED_USER_CONTEXT_FRACTION))
+        summary_remaining = min(
+            summary_remaining, RETAINED_SUMMARY_TOKEN_BUDGET, int(ctx * RETAINED_SUMMARY_CONTEXT_FRACTION),
+        )
     seen_summary_texts: set = set()
 
     def _retain_summary(text: Optional[str], retained_item: dict[str, Any]) -> None:
@@ -397,7 +407,14 @@ def prune_pre_checkpoint_items(
         elif user_remaining > 0:
             content = item.get("content")
             parts_cost = _input_text_parts_cost(content)
-            cost = parts_cost if parts_cost is not None else _approx_tokens(text)
+            if parts_cost is not None:
+                cost = parts_cost
+            else:
+                from agent.image_token_cost import current_image_token_cost
+                from agent.model_metadata import _count_image_tokens
+
+                image_cost = _count_image_tokens(item, current_image_token_cost())
+                cost = (_approx_tokens(text) if text else 0) + image_cost if image_cost > 0 else _approx_tokens(text)
             if cost <= user_remaining:
                 retained_reversed.append(item)
                 user_remaining -= cost

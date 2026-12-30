@@ -12,9 +12,10 @@ _LEAN_TAIL_KEEP_TOOL_ROUNDS = 6
 _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
 
 
-# Matches what ``_lean_recovery_stub`` emits, so later passes treat a demoted row as already summarised: with a session
-# id and a reload marker the stub can pass the Phase-1 prune floor, and re-summarising it would drop both pointers.
-_DEMOTED_STUB_RE = re.compile(r"\[[^\s\]]* output demoted at compaction — [\d,]+ chars preserved in session history\.")
+# Matches what ``_lean_recovery_stub`` emits (legacy and enriched with arguments/failure suffix), so later passes treat
+# a demoted row as already summarised: with a session id and a reload marker the stub can pass the Phase-1 prune floor,
+# and re-summarising it would drop both pointers.
+_DEMOTED_STUB_RE = re.compile(r"\[[^\]]* output demoted at compaction — [\d,]+ chars preserved in session history\.")
 
 # :func:`lean_tail_budget`: the lean tail never claims more than this share of the trigger. A configured
 # ``threshold_tokens`` (or aux summariser ceiling) far below the window left the 10K floor at 83% of a 12K trigger, and
@@ -48,14 +49,17 @@ def is_demoted_stub(content: str) -> bool:
     return len(content) < 1_000 and _DEMOTED_STUB_RE.match(content) is not None or has_archive_pointer(content)
 
 
-def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str) -> str:
+def _lean_recovery_stub(
+    tool_name: str, content_len: int, session_id: str, *, args_preview: str = "", failure_suffix: str = "",
+) -> str:
     """One-line replacement for a demoted tail tool result."""
     # Search defaults to user/assistant rows, so demoted tool output needs an explicit tool filter.
     hint = (f" Recover with session_search(query=..., session_id='{session_id}', role_filter='tool', detail='full')"
             if session_id else "")
+    args_part = args_preview.replace("]", ")") if args_preview else ""
     return (
-        f"[{tool_name or 'tool'} output demoted at compaction — {content_len:,} "
-        f"chars preserved in session history.{hint}]"
+        f"[{tool_name or 'tool'}{args_part} output demoted at compaction — {content_len:,} "
+        f"chars preserved in session history.{hint}]{failure_suffix}"
     )
 
 
@@ -84,8 +88,10 @@ def demote_stale_tail_tools(
     each demoted original is archived and its stub names the file (a failed write keeps that row whole). Returns
     a new list (untouched rows shared, demoted copied) and the number of rows demoted."""
     from agent.context_compressor import (
-        SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub, _result_failure_suffix, _rewritten, _skill_pruned_marker,
+        SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub, _json_dict, _result_failure_suffix, _rewritten,
+        _skill_pruned_marker, _tool_calls_by_id,
     )
+    from agent.context_compressor_prune import stub_arguments
 
     rounds_seen = 0
     protected: set[int] = set()
@@ -99,6 +105,7 @@ def demote_stale_tail_tools(
     result = list(messages)
     demoted = 0
     skills: dict[str, str] | None = None
+    calls: dict[str, tuple] | None = None
     for i in range(tail_start, len(messages)):
         msg = messages[i]
         content = msg.get("content")
@@ -106,9 +113,23 @@ def demote_stale_tail_tools(
             continue
         if len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or SKILL_PRUNED_MARKER_PREFIX in content or _is_summary_stub(content):
             continue
-        stub = _lean_recovery_stub(msg.get("tool_name") or "", len(content), session_id)
+        calls = _tool_calls_by_id(messages) if calls is None else calls
+        call_id = str(msg.get("tool_call_id") or "")
+        call_info = calls.get(call_id) if call_id else None
+        call_name, raw_args = call_info if call_info is not None else ("", None)
+        tool_name = (
+            msg.get("tool_name")
+            or msg.get("name")
+            or (call_name if isinstance(call_name, str) and call_name and call_name != "unknown" else "")
+        )
+        args_dict = raw_args if isinstance(raw_args, dict) else _json_dict(raw_args) if raw_args else {}
+        args_preview = stub_arguments(args_dict) if args_dict else ""
+        failure_suffix = _result_failure_suffix(content)
+        stub = _lean_recovery_stub(
+            tool_name, len(content), session_id, args_preview=args_preview, failure_suffix=failure_suffix,
+        )
         skills = skill_view_names_by_call_id(messages) if skills is None else skills
-        if (skill := skills.get(str(msg.get("tool_call_id") or ""))) and not _result_failure_suffix(content):
+        if (skill := skills.get(call_id)) and not failure_suffix:
             stub += " " + _skill_pruned_marker(skill)
         result[i] = _rewritten(msg, stub)
         demoted += 1
