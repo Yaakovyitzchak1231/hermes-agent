@@ -13,6 +13,8 @@ _CHECKPOINT = {"type": "compaction", "encrypted_content": "blob_cp"}
 
 
 def test_image_only_user_message_survives_pre_checkpoint_pruning_verbatim():
+    from agent.image_token_cost import current_image_token_cost
+
     image_only = {"role": "user", "content": [_RESPONSES_IMAGE_PART]}
     items = [
         image_only,
@@ -20,7 +22,7 @@ def test_image_only_user_message_survives_pre_checkpoint_pruning_verbatim():
         {"role": "user", "content": "after checkpoint"},
     ]
 
-    pruned = prune_pre_checkpoint_items(items, retained_user_token_budget=1)
+    pruned = prune_pre_checkpoint_items(items, retained_user_token_budget=current_image_token_cost())
 
     assert pruned == [
         _CHECKPOINT,
@@ -31,11 +33,17 @@ def test_image_only_user_message_survives_pre_checkpoint_pruning_verbatim():
 
 
 def test_image_only_user_message_still_obeys_retention_budget():
+    from agent.image_token_cost import current_image_token_cost
+
     image_only = {"role": "user", "content": [_RESPONSES_IMAGE_PART]}
 
     assert prune_pre_checkpoint_items(
         [image_only, _CHECKPOINT],
         retained_user_token_budget=0,
+    ) == [_CHECKPOINT]
+    assert prune_pre_checkpoint_items(
+        [image_only, _CHECKPOINT],
+        retained_user_token_budget=current_image_token_cost() - 1,
     ) == [_CHECKPOINT]
 
 

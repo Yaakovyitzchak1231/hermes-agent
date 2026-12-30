@@ -138,11 +138,17 @@ class MicroCompactionMixin:
         from the transcript this call cannot see."""
         from agent.auxiliary_client import aux_interrupt_protection, call_llm
 
+        self._micro_last_summarize_hit_length = False
+        defrag_threshold = max(0, int(getattr(self, "_micro_compact_defrag_threshold_tokens", 2000) or 0))
+        # Ceiling sits above the defrag threshold so the rolling summary can reach _needs_defrag()
+        # instead of hitting finish_reason="length" below it.
+        ceiling = max(1500, defrag_threshold + 500)
+        configured_max = getattr(self, "max_summary_tokens", None)
         call_kwargs = {
             "task": "compression",
             "messages": self._build_micro_summary_prompt(
                 self._micro_compact_rolling_summary, exchange_text, getattr(self, "_micro_language_ref", "")),
-            "max_tokens": min(1500, self.max_summary_tokens or 1500),
+            "max_tokens": min(ceiling, configured_max) if configured_max else ceiling,
             "temperature": 0.1,
         }
         self._apply_summary_route(call_kwargs)
@@ -159,8 +165,9 @@ class MicroCompactionMixin:
             logger.info("micro-summarization call failed: %s", exc)
             return None
 
-        # A length stop means a partial merge; leave the exchange unabsorbed so a later pass retries.
+        # A length stop means a partial merge; leave the exchange unabsorbed so the caller can defrag or retry.
         if _cc()._response_finish_reason(response) == "length":
+            self._micro_last_summarize_hit_length = True
             logger.warning(
                 "micro-summarization output hit the token cap (finish_reason=length) — discarding partial summary",
             )
@@ -244,6 +251,7 @@ class MicroCompactionMixin:
     def _reset_micro_failure_tracking(self) -> None:
         self._micro_compact_consecutive_failures = 0
         self._micro_compact_last_failure_cursor = -1
+        self._micro_compact_last_length_defrag_cursor = -1
 
     def _micro_compact(
         self, messages: list[dict[str, Any]], *, turn_session_id: Optional[str] = None,
@@ -289,29 +297,41 @@ class MicroCompactionMixin:
         if _skip:  # unanswerable watermark (unbounded archive) or a stale generation (no lease): skip
             _telemetry(_skip, messages, tokens_after=_tokens_before)
             return messages
-        # Pre-pass state, restored when the commit finds a compaction landed during the summary call.
+        # Pre-pass state, restored when the commit finds a compaction landed during the summary call
+        # or fails to persist to state.db.
         _pre_cursor, _pre_summary = self._micro_compact_cursor, self._micro_compact_rolling_summary
+        _pre_flush_invalidated = self._flush_scan_cursor_invalidated
 
-        # Defrag rewrites summary text/marker in place (no splice, no cursor move) instead of
-        # absorbing this turn.
-        if self._needs_defrag():
+        def _run_defrag(*, reset_failures: bool = True, emit_on_failure: bool = True) -> tuple[bool, Optional[str]]:
             _marker = next((e for e in reversed(messages) if _is_micro_marker(e)), None)
             _pre_marker = dict(_marker) if _marker is not None else None
             defragged = self._defrag_rolling_summary(messages)
             if defragged and not self._sync_micro_compact_to_db(
                 messages, held=_held, start_watermark=_start_watermark,
             ):
-                # Stale generation: undo the in-place rewrite so the finalizer never persists it.
+                # Stale generation or DB sync error: undo the in-place rewrite so the finalizer never persists it.
                 self._micro_compact_rolling_summary = _pre_summary
-                if _marker is not None:
+                self._flush_scan_cursor_invalidated = _pre_flush_invalidated
+                if _marker is not None and _pre_marker is not None:
                     _marker.clear()
                     _marker.update(_pre_marker)
-                _telemetry("stale_generation", messages, tokens_after=_tokens_before)
-                return messages
+                _outcome = getattr(self, "_micro_last_db_sync_error", None) or "stale_generation"
+                if emit_on_failure:
+                    _telemetry(_outcome, messages, tokens_after=_tokens_before)
+                return False, _outcome
             if defragged:
-                self._reset_micro_failure_tracking()
-            outcome = "defrag" if defragged else "defrag_failed"
-            _telemetry(outcome, messages, tokens_after=estimate_messages_tokens_rough(messages))
+                if reset_failures:
+                    self._reset_micro_failure_tracking()
+                _telemetry("defrag", messages, tokens_after=estimate_messages_tokens_rough(messages))
+                return True, "defrag"
+            if emit_on_failure:
+                _telemetry("defrag_failed", messages, tokens_after=estimate_messages_tokens_rough(messages))
+            return False, "defrag_failed"
+
+        # Defrag rewrites summary text/marker in place (no splice, no cursor move) instead of
+        # absorbing this turn.
+        if self._needs_defrag():
+            _run_defrag()
             return messages
 
         # Cumulative iff it subsumes an earlier marker; captured before summarizing.
@@ -320,24 +340,46 @@ class MicroCompactionMixin:
         exchange_text = self._serialize_for_summary(messages[exchange_start:exchange_end])
         _exchange_tokens = estimate_tokens_rough(exchange_text)
         self._micro_language_ref = self._micro_language_reference(messages)
+        self._micro_last_summarize_hit_length = False
         updated_summary = self._micro_summarize_one(exchange_text)
         if updated_summary is None:
+            _hit_length = getattr(self, "_micro_last_summarize_hit_length", False)
+            self._micro_last_summarize_hit_length = False
+            if (
+                _hit_length
+                and self._micro_compact_rolling_summary.strip()
+                and getattr(self, "_micro_compact_last_length_defrag_cursor", -1) != exchange_start
+            ):
+                defragged, _defrag_outcome = _run_defrag(reset_failures=False, emit_on_failure=False)
+                if defragged:
+                    self._micro_compact_last_length_defrag_cursor = exchange_start
+                    return messages
+                _outcome = self._record_micro_failure(exchange_start, exchange_end)
+                _telemetry(
+                    _outcome if _outcome == "exchange_skipped" else (_defrag_outcome or _outcome),
+                    messages,
+                    tokens_after=_tokens_before,
+                    exchange_tokens=_exchange_tokens,
+                )
+                return messages
             _outcome = self._record_micro_failure(exchange_start, exchange_end)
             _telemetry(_outcome, messages, tokens_after=_tokens_before, exchange_tokens=_exchange_tokens)
             return messages
 
         self._micro_compact_rolling_summary = updated_summary
         self._micro_compact_cursor = exchange_end
-        self._reset_micro_failure_tracking()
 
         result = self._splice_micro_compact_result(messages, exchange_start, exchange_end, supersede=_cumulative)
         self._micro_compact_cursor = self._cursor_after_splice(result, exchange_start + 1)
         if not self._sync_micro_compact_to_db(result, held=_held, start_watermark=_start_watermark):
-            # Another compaction committed during the summary call. A true no-op: returning the spliced
-            # list would let finalize_turn persist its unmarked summary row beside the winning generation.
+            # Another compaction committed during the summary call, or the DB write failed. A true no-op:
+            # returning the spliced list would let finalize_turn persist an unmarked summary row or desync state.db.
             self._micro_compact_cursor, self._micro_compact_rolling_summary = _pre_cursor, _pre_summary
-            _telemetry("stale_generation", messages, tokens_after=_tokens_before)
+            self._flush_scan_cursor_invalidated = _pre_flush_invalidated
+            _outcome = getattr(self, "_micro_last_db_sync_error", None) or "stale_generation"
+            _telemetry(_outcome, messages, tokens_after=_tokens_before)
             return messages
+        self._reset_micro_failure_tracking()
         _telemetry(
             "absorbed", result, tokens_after=estimate_messages_tokens_rough(result), exchange_tokens=_exchange_tokens,
         )
@@ -462,6 +504,7 @@ class MicroCompactionMixin:
         Without this the old exchange rows stay ``active=1`` and a resume double-loads both the
         summary and the originals. Returns False only when *held* turned out to be a stale generation
         (nothing written); the caller must then discard the pass. Any other outcome returns True."""
+        self._micro_last_db_sync_error: Optional[str] = None
         session_db, session_id = getattr(self, "_session_db", None), getattr(self, "_session_id", "")
         if not session_db or not session_id:
             return True
@@ -495,18 +538,23 @@ class MicroCompactionMixin:
             # Another compaction committed during the summary call. Nothing is written: the store already
             # holds the winning generation. The caller discards the pass (original list, pre-pass cursor
             # and summary); otherwise finalize_turn would append the unmarked summary row beside the winner.
+            self._micro_last_db_sync_error = "stale_generation"
             logger.info("Micro-compaction commit skipped, %s", exc)
             return False
         except HeldRowRewritten as exc:
             # The in-transaction CAS fence tripped: a held row changed between the precheck and the
             # commit. Same disposition as a stale generation — nothing written, the pass is discarded.
+            self._micro_last_db_sync_error = "stale_generation"
             logger.info("Micro-compaction commit skipped, %s", exc)
             return False
-        except Exception:
-            logger.info(
-                "Micro-compaction DB sync failed — resume will double-load "
-                "compacted messages until the next batch compression"
+        except Exception as exc:
+            self._micro_last_db_sync_error = "db_sync_failed"
+            logger.warning(
+                "Micro-compaction DB sync failed — rolling back pass to keep state.db synchronized: %s",
+                exc,
+                exc_info=True,
             )
+            return False
         return True
 
     def _splice_micro_compact_result(
@@ -564,16 +612,17 @@ class MicroCompactionMixin:
         for msg in result:
             prev = merged[-1] if merged else None
             if prev is not None and _plain_user(msg) and _plain_user(prev) and can_fold_user_sources(prev, msg):
+                # Clone before mutating so a rolled-back pass leaves the caller's original dict untouched.
+                prev = dict(prev)
+                merged[-1] = prev
                 prev["content"] = "\n\n".join(c for c in (prev["content"], msg["content"]) if c)
                 drop_stale_api_content(prev)  # merged content invalidates the api_content sidecar
                 # The originals stay in display history as compacted rows; showing the join too
                 # would paint every merged input twice on resume.
                 prev["display_metadata"] = {**(prev.get("display_metadata") or {}),
                                             MODEL_ONLY_DISPLAY_METADATA_KEY: True}
-                # The merge rewrites a live dict that may carry _db_persisted: pop the stamp
-                # and flag the finalizer to invalidate the bounded flush-scan cursor, or the
-                # merged text is identity-skipped and never reaches state.db. Same contract
-                # as the defrag rewrite site above.
+                # Clear the persisted stamp so the DB sync rewrites the merged row and the
+                # finalizer invalidates the bounded flush-scan cursor.
                 prev.pop(_cc()._DB_PERSISTED_MARKER, None)
                 self._flush_scan_cursor_invalidated = True
                 record_absorbed_message(prev, msg)  # merge witness: prev keeps its uid, records msg's

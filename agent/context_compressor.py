@@ -1927,7 +1927,7 @@ class ContextCompressor(
         self._micro_compact_cursor = 0
         self._micro_compact_rolling_summary = ""
         self._micro_compact_consecutive_failures = 0
-        self._micro_compact_last_failure_cursor = -1
+        self._micro_compact_last_failure_cursor = self._micro_compact_last_length_defrag_cursor = -1
 
     def _emit_init_summary_once(self) -> None:
         """Emit the init log line once, on first context-length resolution (keeps __init__ non-blocking)."""

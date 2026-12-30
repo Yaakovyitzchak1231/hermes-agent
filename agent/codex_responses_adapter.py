@@ -855,7 +855,7 @@ def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
     current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
-    client_video_read: bool = False,
+    client_video_read: bool = False, context_length: Optional[int] = None,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -1000,7 +1000,7 @@ def _chat_messages_to_responses_input(
     if not native_compaction_eligible:
         return items
     from agent.native_compaction import prune_pre_checkpoint_items
-    return prune_pre_checkpoint_items(items, item_sources=item_sources)
+    return prune_pre_checkpoint_items(items, item_sources=item_sources, context_length=context_length)
 
 
 class ResponsesRouteFlags(NamedTuple):
@@ -1040,6 +1040,16 @@ class NativeReplayRoute(NamedTuple):
     replay_encrypted_reasoning: bool
     current_issuer_kind: str
     current_issuer_model: Optional[str]
+    context_length: Optional[int] = None
+
+
+def _resolved_agent_context_length(agent: Any) -> Optional[int]:
+    """Return the agent's cached positive integer context window, or None (never triggers probes)."""
+    compressor = getattr(agent, "context_compressor", None)
+    for raw_ctx in (getattr(compressor, "_resolved_context_length", None), getattr(agent, "context_length", None)):
+        if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+            return raw_ctx
+    return None
 
 
 def native_replay_route(agent: Any) -> Optional[NativeReplayRoute]:
@@ -1059,6 +1069,7 @@ def native_replay_route(agent: Any) -> Optional[NativeReplayRoute]:
         replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
         current_issuer_kind=_classify_responses_issuer(base_url=getattr(agent, "base_url", None), **route),
         current_issuer_model=_wire_model_identity(effective_model),
+        context_length=_resolved_agent_context_length(agent),
     )
 
 

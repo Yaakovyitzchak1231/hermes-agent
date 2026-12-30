@@ -161,7 +161,9 @@ def try_native_manual_compaction(
             return None
 
         is_codex_backend, is_xai_responses, endpoint, context_management = route
-        from agent.codex_responses_adapter import _classify_responses_issuer, _wire_model_identity
+        from agent.codex_responses_adapter import (
+            _classify_responses_issuer, _resolved_agent_context_length, _wire_model_identity,
+        )
         from agent.codex_runtime import _consume_codex_event_stream
         from agent.memory_provider import spawn_context_thread
         from agent.sdk_transform_bypass import bypass_sdk_request_transform
@@ -191,6 +193,7 @@ def try_native_manual_compaction(
             is_xai_responses=is_xai_responses,
             replay_encrypted_reasoning=True,
             context_management=context_management,
+            context_length=_resolved_agent_context_length(agent),
         )
         resp_kwargs.pop("context_management", None)
         input_items = list(resp_kwargs.get("input") or [])
