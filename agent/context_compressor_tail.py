@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from agent.context_compressor_prune import stub_arguments
+
 # Demote tool results older than the newest N rounds so the tail budget binds
 # (the tool-group alignment floor otherwise keeps ~32K of tool output alive).
 _LEAN_TAIL_KEEP_TOOL_ROUNDS = 6
@@ -91,7 +93,6 @@ def demote_stale_tail_tools(
         SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub, _json_dict, _result_failure_suffix, _rewritten,
         _skill_pruned_marker, _tool_calls_by_id,
     )
-    from agent.context_compressor_prune import stub_arguments
 
     rounds_seen = 0
     protected: set[int] = set()

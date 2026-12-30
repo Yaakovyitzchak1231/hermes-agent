@@ -251,6 +251,7 @@ class MicroCompactionMixin:
     def _reset_micro_failure_tracking(self) -> None:
         self._micro_compact_consecutive_failures = 0
         self._micro_compact_last_failure_cursor = -1
+        self._micro_compact_last_length_defrag_cursor = -1
 
     def _micro_compact(
         self, messages: list[dict[str, Any]], *, turn_session_id: Optional[str] = None,
@@ -301,7 +302,7 @@ class MicroCompactionMixin:
         _pre_cursor, _pre_summary = self._micro_compact_cursor, self._micro_compact_rolling_summary
         _pre_flush_invalidated = self._flush_scan_cursor_invalidated
 
-        def _run_defrag() -> list[dict[str, Any]]:
+        def _run_defrag(*, reset_failures: bool = True, emit_on_failure: bool = True) -> tuple[bool, Optional[str]]:
             _marker = next((e for e in reversed(messages) if _is_micro_marker(e)), None)
             _pre_marker = dict(_marker) if _marker is not None else None
             defragged = self._defrag_rolling_summary(messages)
@@ -315,18 +316,23 @@ class MicroCompactionMixin:
                     _marker.clear()
                     _marker.update(_pre_marker)
                 _outcome = getattr(self, "_micro_last_db_sync_error", None) or "stale_generation"
-                _telemetry(_outcome, messages, tokens_after=_tokens_before)
-                return messages
+                if emit_on_failure:
+                    _telemetry(_outcome, messages, tokens_after=_tokens_before)
+                return False, _outcome
             if defragged:
-                self._reset_micro_failure_tracking()
-            outcome = "defrag" if defragged else "defrag_failed"
-            _telemetry(outcome, messages, tokens_after=estimate_messages_tokens_rough(messages))
-            return messages
+                if reset_failures:
+                    self._reset_micro_failure_tracking()
+                _telemetry("defrag", messages, tokens_after=estimate_messages_tokens_rough(messages))
+                return True, "defrag"
+            if emit_on_failure:
+                _telemetry("defrag_failed", messages, tokens_after=estimate_messages_tokens_rough(messages))
+            return False, "defrag_failed"
 
         # Defrag rewrites summary text/marker in place (no splice, no cursor move) instead of
         # absorbing this turn.
         if self._needs_defrag():
-            return _run_defrag()
+            _run_defrag()
+            return messages
 
         # Cumulative iff it subsumes an earlier marker; captured before summarizing.
         _cumulative = bool(self._micro_compact_rolling_summary.strip())
@@ -337,9 +343,25 @@ class MicroCompactionMixin:
         self._micro_last_summarize_hit_length = False
         updated_summary = self._micro_summarize_one(exchange_text)
         if updated_summary is None:
-            if getattr(self, "_micro_last_summarize_hit_length", False) and self._micro_compact_rolling_summary.strip():
-                self._micro_last_summarize_hit_length = False
-                return _run_defrag()
+            _hit_length = getattr(self, "_micro_last_summarize_hit_length", False)
+            self._micro_last_summarize_hit_length = False
+            if (
+                _hit_length
+                and self._micro_compact_rolling_summary.strip()
+                and getattr(self, "_micro_compact_last_length_defrag_cursor", -1) != exchange_start
+            ):
+                defragged, _defrag_outcome = _run_defrag(reset_failures=False, emit_on_failure=False)
+                if defragged:
+                    self._micro_compact_last_length_defrag_cursor = exchange_start
+                    return messages
+                _outcome = self._record_micro_failure(exchange_start, exchange_end)
+                _telemetry(
+                    _outcome if _outcome == "exchange_skipped" else (_defrag_outcome or _outcome),
+                    messages,
+                    tokens_after=_tokens_before,
+                    exchange_tokens=_exchange_tokens,
+                )
+                return messages
             _outcome = self._record_micro_failure(exchange_start, exchange_end)
             _telemetry(_outcome, messages, tokens_after=_tokens_before, exchange_tokens=_exchange_tokens)
             return messages

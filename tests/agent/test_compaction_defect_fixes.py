@@ -7,7 +7,10 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agent.codex_responses_adapter import _chat_messages_to_responses_input, native_replay_route
+from agent.chat_completion_helpers import _build_codex_kwargs
+from agent.codex_responses_adapter import (
+    _chat_messages_to_responses_input, native_replay_route, native_responses_replay_items,
+)
 from agent.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY,
     ContextCompressor,
@@ -22,7 +25,8 @@ from agent.native_compaction import (
     RETAINED_USER_MESSAGE_TOKEN_BUDGET,
     prune_pre_checkpoint_items,
 )
-from session_rules.turns import MICRO_COMPACT_MARKER_KEY
+from agent.transports.codex import ResponsesApiTransport
+from session_rules.turns import MICRO_COMPACT_MARKER_KEY, flatten_message_text
 
 
 def _make_tail_messages(old_tool_msg: dict, assistant_tool_calls: list[dict] | None = None) -> list[dict]:
@@ -172,6 +176,86 @@ class TestMicroCompactionFixes:
         assert cc._micro_compact_consecutive_failures == 0
         assert cc._micro_compact_cursor == 3
 
+    def test_length_stop_with_failed_defrag_counts_toward_retry_limit_and_skips_exchange(self):
+        cc = _micro_compressor()
+        messages = _micro_conversation(exchanges=8)
+        cc._micro_compact_rolling_summary = "existing rolling summary " * 50
+        messages[2] = {
+            "role": "assistant",
+            "content": cc._render_micro_marker_content(cc._micro_compact_rolling_summary),
+            COMPRESSED_SUMMARY_METADATA_KEY: True,
+            MICRO_COMPACT_MARKER_KEY: True,
+        }
+        cc._micro_compact_cursor = 3
+
+        def always_length(**_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content="truncated"))]
+            )
+
+        emitted: list[dict] = []
+        with (
+            patch("agent.auxiliary_client.call_llm", side_effect=always_length),
+            patch("agent.micro_compaction.publish_micro", side_effect=lambda payload, **_kw: emitted.append(payload)),
+        ):
+            for attempt in range(1, _MICRO_COMPACT_MAX_CONSECUTIVE_FAILURES):
+                messages = cc._micro_compact(messages)
+                assert cc._micro_compact_cursor == 3
+                assert cc._micro_compact_consecutive_failures == attempt
+                assert emitted[-1]["outcome"] == "defrag_failed"
+
+            # Final attempt hits the retry limit and skips the stuck exchange.
+            messages = cc._micro_compact(messages)
+
+        assert cc._micro_compact_cursor > 3
+        assert cc._micro_compact_consecutive_failures == 0
+        assert emitted[-1]["outcome"] == "exchange_skipped"
+
+    def test_length_stop_after_successful_defrag_bounds_retries_and_skips_stuck_exchange(self):
+        cc = _micro_compressor()
+        messages = _micro_conversation(exchanges=8)
+        cc._micro_compact_rolling_summary = "existing rolling summary " * 50
+        messages[2] = {
+            "role": "assistant",
+            "content": cc._render_micro_marker_content(cc._micro_compact_rolling_summary),
+            COMPRESSED_SUMMARY_METADATA_KEY: True,
+            MICRO_COMPACT_MARKER_KEY: True,
+        }
+        cc._micro_compact_cursor = 3
+
+        call_count = 0
+
+        def defrag_once_then_always_length(**_kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                # First defrag attempt succeeds.
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="compact defrag"))]
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content="truncated"))]
+            )
+
+        emitted: list[dict] = []
+        with (
+            patch("agent.auxiliary_client.call_llm", side_effect=defrag_once_then_always_length),
+            patch("agent.micro_compaction.publish_micro", side_effect=lambda payload, **_kw: emitted.append(payload)),
+        ):
+            # Pass 1: length stop -> defrag succeeds once.
+            messages = cc._micro_compact(messages)
+            assert emitted[-1]["outcome"] == "defrag"
+            assert cc._micro_compact_cursor == 3
+            assert cc._micro_compact_consecutive_failures == 0
+
+            # Subsequent passes on the same stuck exchange do not re-defrag forever; they count and skip.
+            for _ in range(_MICRO_COMPACT_MAX_CONSECUTIVE_FAILURES):
+                messages = cc._micro_compact(messages)
+
+        assert cc._micro_compact_cursor > 3
+        assert cc._micro_compact_consecutive_failures == 0
+        assert emitted[-1]["outcome"] == "exchange_skipped"
+
     def test_merge_rollback_on_cas_conflict_and_db_exception_leaves_original_dicts_unmodified(self, caplog):
         for exc_factory, expected_outcome in [
             (lambda: StaleHeldHistory("stale"), "stale_generation"),
@@ -315,3 +399,75 @@ class TestNativeCompactionFixes:
         route = native_replay_route(agent)
         assert route is not None
         assert route.context_length == 32_000
+
+    def test_estimated_replay_and_outgoing_request_items_match_for_small_context_window(self):
+        checkpoint = {"type": "compaction", "encrypted_content": "blob"}
+        # 32K window -> 8K user token budget (~32K ASCII chars) and 4K summary token budget (~16K ASCII chars).
+        # Summary is ~5K tokens (20K chars -> dropped under 32K window, kept under 256K default).
+        # Two user turns are ~6K tokens each (24K chars -> newer fits, older truncated under 32K window).
+        pre_summary = {
+            "role": "assistant",
+            "content": "S" * 20_000,
+            COMPRESSED_SUMMARY_METADATA_KEY: True,
+        }
+        older_user = {"role": "user", "content": "A" * 24_000}
+        newer_user = {"role": "user", "content": "B" * 24_000}
+        messages = [
+            pre_summary,
+            older_user,
+            {"role": "assistant", "content": "ack"},
+            newer_user,
+            {"role": "assistant", "content": "done", "codex_reasoning_items": [checkpoint]},
+            {"role": "user", "content": "next"},
+        ]
+        transport = ResponsesApiTransport()
+        agent = SimpleNamespace(
+            api_mode="codex_responses",
+            provider="openai-codex",
+            base_url="https://chatgpt.com/backend-api/codex",
+            model="gpt-5.4",
+            codex_responses_native_compaction="auto",
+            compression_enabled=True,
+            compression_checkpoint_required=False,
+            context_compressor=SimpleNamespace(_resolved_context_length=32_000, threshold_tokens=24_000),
+            max_tokens=None,
+            session_id="sess-32k",
+            _get_transport=lambda: transport,
+            _prepare_messages_for_non_vision_model=lambda msgs: msgs,
+            _resolved_api_call_timeout=lambda: 60.0,
+            _endpoint_reasoning_payload=lambda: None,
+            _codex_reasoning_replay_enabled=True,
+        )
+
+        route = native_replay_route(agent)
+        estimated_items = native_responses_replay_items(route, messages)
+        outgoing_kwargs = _build_codex_kwargs(
+            agent,
+            [{"role": "system", "content": "sys"}, *messages],
+            tools_for_api=[],
+            reasoning_config=None,
+            request_overrides=None,
+            cache_scope_id="scope-32k",
+        )
+        outgoing_items = outgoing_kwargs["input"]
+
+        assert estimated_items is not None
+        assert outgoing_items == estimated_items
+        # Verify the 32K scaled budgets actually bound both estimate and outgoing payload:
+        # summary (>4K tokens) is dropped, and older_user is truncated (never kept whole).
+        outgoing_texts = [flatten_message_text(item.get("content")) for item in outgoing_items if isinstance(item, dict)]
+        assert not any(text.startswith("SSS") for text in outgoing_texts)
+        retained_older = [text for text in outgoing_texts if text.startswith("AAA")]
+        assert len(retained_older) == 1
+        assert len(retained_older[0]) < len(older_user["content"])
+        # Contrast with omitting context_length (default 64K/32K budgets): both summary and older_user fit whole.
+        unbounded_items = transport.convert_messages(
+            messages,
+            is_codex_backend=True,
+            base_url=agent.base_url,
+            model=agent.model,
+            context_management=outgoing_kwargs["context_management"],
+        )
+        unbounded_texts = [flatten_message_text(item.get("content")) for item in unbounded_items if isinstance(item, dict)]
+        assert pre_summary["content"] in unbounded_texts
+        assert older_user["content"] in unbounded_texts

@@ -1043,6 +1043,15 @@ class NativeReplayRoute(NamedTuple):
     context_length: Optional[int] = None
 
 
+def _resolved_agent_context_length(agent: Any) -> Optional[int]:
+    """Return the agent's cached positive integer context window, or None (never triggers probes)."""
+    compressor = getattr(agent, "context_compressor", None)
+    for raw_ctx in (getattr(compressor, "_resolved_context_length", None), getattr(agent, "context_length", None)):
+        if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+            return raw_ctx
+    return None
+
+
 def native_replay_route(agent: Any) -> Optional[NativeReplayRoute]:
     """Resolve eligibility and provenance before looking at any stored checkpoint."""
     if getattr(agent, "api_mode", None) != "codex_responses":
@@ -1054,16 +1063,13 @@ def native_replay_route(agent: Any) -> Optional[NativeReplayRoute]:
         return None
     # The wire model may be rewritten per request (fast mode); provenance must match what the transport stamps.
     effective_model = effective_request_overrides(agent).get("model", getattr(agent, "model", None))
-    compressor = getattr(agent, "context_compressor", None)
-    raw_ctx = getattr(compressor, "_resolved_context_length", None) or getattr(agent, "context_length", None)
-    context_length = raw_ctx if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0 else None
     return NativeReplayRoute(
         is_xai_responses=route["is_xai_responses"],
         drop_replay_item_ids=not route["endpoint"].replay_item_ids,
         replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
         current_issuer_kind=_classify_responses_issuer(base_url=getattr(agent, "base_url", None), **route),
         current_issuer_model=_wire_model_identity(effective_model),
-        context_length=context_length,
+        context_length=_resolved_agent_context_length(agent),
     )
 
 

@@ -892,6 +892,7 @@ class ResponsesApiTransport(ProviderTransport):
             current_issuer_model=self._last_issuer_model,
             native_compaction_eligible=_native_compaction_active(kwargs.get("context_management")),
             client_video_read=kwargs.get("client_video_read") is True,
+            context_length=kwargs.get("context_length"),
         )
 
     def convert_tools(self, tools: Optional[list[dict[str, Any]]]) -> Any:
@@ -979,7 +980,7 @@ class ResponsesApiTransport(ProviderTransport):
                 payload_messages, is_xai_responses=is_xai_responses, endpoint=endpoint,
                 replay_encrypted_reasoning=replay_encrypted_reasoning, base_url=params.get("base_url"),
                 is_codex_backend=is_codex_backend, context_management=context_management, model=wire_model,
-                client_video_read=client_video_read,
+                client_video_read=client_video_read, context_length=params.get("context_length"),
             ),
             "store": False,
         }

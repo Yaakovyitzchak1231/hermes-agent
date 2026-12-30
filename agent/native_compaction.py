@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 from agent.codex_headers import is_official_codex_base_url
 from agent.delegation_context import is_delegated_child_context
+from agent.image_token_cost import current_image_token_cost
+from agent.model_metadata import _count_image_tokens
 from session_rules.checkpoints import has_compaction_checkpoint, is_compaction_item as _is_compaction_item, is_usable_checkpoint
 from session_rules.turns import is_compaction_summary_message, flatten_message_text
 from utils import is_truthy_value
@@ -410,9 +412,6 @@ def prune_pre_checkpoint_items(
             if parts_cost is not None:
                 cost = parts_cost
             else:
-                from agent.image_token_cost import current_image_token_cost
-                from agent.model_metadata import _count_image_tokens
-
                 image_cost = _count_image_tokens(item, current_image_token_cost())
                 cost = (_approx_tokens(text) if text else 0) + image_cost if image_cost > 0 else _approx_tokens(text)
             if cost <= user_remaining:
