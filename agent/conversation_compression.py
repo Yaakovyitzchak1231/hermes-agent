@@ -2035,9 +2035,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
         )
         _aux_cfg_ctx = _configured_compression_context_length(agent)
         if _aux_cfg_ctx is None and _aux_inherits_main_route(agent, aux_model, aux_base_url):
-            # Same model on the same route: reuse the main model's already-resolved window (which honours
-            # model.context_length / provider pins). Re-resolving from scratch lost the pin and auto-lowered
-            # the session threshold to a catch-all catalog value (#89500, #45519).
+            # Same model/route: reuse main model's resolved window (honours pins; avoids catalog drift #89500, #45519).
             aux_context = int(agent.context_compressor.context_length)
         else:
             aux_context = get_model_context_length(
@@ -2056,6 +2054,8 @@ def check_compression_model_feasibility(agent: Any) -> None:
                 f"auxiliary.compression.context_length to override the "
                 f"detected value if it is wrong."
             )
+        if aux_context:
+            agent.context_compressor._effective_aux_context, agent.context_compressor._effective_aux_model = aux_context, aux_model
         if aux_context < agent.context_compressor.threshold_tokens:
             _lower_threshold_to_aux_context(
                 agent, aux_model=aux_model, aux_context=aux_context, aux_provider=_aux_cfg_provider,

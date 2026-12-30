@@ -2903,9 +2903,9 @@ class TestSummaryPromptBounding:
 
         prompt = "\n".join(m["content"] for m in fake_llm.aux_requests()[0]["messages"])
         assert summary.startswith(SUMMARY_PREFIX)
-        # previous summary block + new-turns block each capped, plus the
-        # fixed template: well under 3x the cap (unbounded would be ~800K).
-        assert len(prompt) < 2 * cap + 30_000
+        # previous summary block (bounded by _SUMMARY_INPUT_MAX_CHARS) + new-turns block
+        # (bounded by _effective_summary_input_max_chars), plus fixed template.
+        assert len(prompt) < cap + c._effective_summary_input_max_chars() + 30_000
         assert "PREV_HEAD" in prompt
         assert "PREV_TAIL" in prompt
 

@@ -62,7 +62,7 @@ def test_parallel_tool_calls_stay_within_the_summary_input_cap():
         len(m.get("content") or "") + sum(len(tc["function"]["arguments"]) for tc in m.get("tool_calls") or ())
         for m in messages[1:-1]
     )
-    assert sent <= compressor._SUMMARY_INPUT_MAX_CHARS
+    assert sent <= compressor._effective_summary_input_max_chars()
 
 
 def test_request_roles_alternate_when_the_compacted_turns_end_on_a_user_turn():
