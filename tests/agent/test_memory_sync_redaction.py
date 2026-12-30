@@ -136,3 +136,72 @@ def test_provider_tool_url_argument_reaches_the_provider_unmasked():
     for url in urls:
         mgr.handle_tool_call("rec_tool", {"url": url})
     assert provider.seen == [{"url": url} for url in urls]
+
+
+def test_sync_all_does_not_run_redaction_on_calling_thread(monkeypatch):
+    """sync_all must hand off immediately and run _redact_for_provider on the write worker thread."""
+    import threading
+    import agent.memory_manager as mm
+
+    caller_thread = threading.current_thread().ident
+    redaction_threads: list[int | None] = []
+    real_redact = mm._redact_for_provider
+
+    def _tracking_redact(*values, **kwargs):
+        redaction_threads.append(threading.current_thread().ident)
+        return real_redact(*values, **kwargs)
+
+    monkeypatch.setattr(mm, "_redact_for_provider", _tracking_redact)
+    mgr, provider = _manager()
+    try:
+        mgr.sync_all(f"user {_LEAK}", f"assistant {_LEAK}", session_id="s-offthread", messages=_transcript())
+        assert mgr.flush_pending(timeout=5.0)
+        assert redaction_threads
+        assert all(tid != caller_thread for tid in redaction_threads)
+        assert _SECRET not in repr(provider.seen)
+    finally:
+        mgr.shutdown_all()
+
+
+def test_incremental_redaction_scales_linearly_and_preserves_cross_turn_learned_secrets(monkeypatch):
+    """Redacting T turns must scan each message once (O(T)) instead of rescanning the full transcript
+    every turn (O(T^2)), while secrets learned on turn 1 remain masked if repeated bare on later turns."""
+    import agent.memory_manager as mm
+
+    scrub_calls = 0
+    real_scrub = mm._scrub
+
+    def _counting_scrub(text: str, *, urls: bool = True) -> str:
+        nonlocal scrub_calls
+        scrub_calls += 1
+        return real_scrub(text, urls=urls)
+
+    monkeypatch.setattr(mm, "_scrub", _counting_scrub)
+    key = "Ab8RN6Jx2kq9Zs0VwT4yLm3PbQe7HcUfGdA1nX5oIr"
+    tool = json.dumps({"output": json.dumps({"embedding": {"api_key": key}, "model": "gemini"})})
+
+    mgr, provider = _manager()
+    try:
+        transcript: list[dict] = []
+        turns = 20
+        for t in range(turns):
+            if t == 0:
+                transcript.append({"role": "user", "content": "show config"})
+                transcript.append({"role": "tool", "content": tool})
+                transcript.append({"role": "assistant", "content": f"Your key is {key}."})
+                mgr.sync_all("show config", f"Your key is {key}.", session_id="s-lin", messages=transcript)
+            else:
+                transcript.append({"role": "user", "content": f"turn {t} prompt"})
+                transcript.append({"role": "assistant", "content": f"turn {t} repeats {key}"})
+                mgr.sync_all(f"turn {t} prompt", f"turn {t} repeats {key}", session_id="s-lin", messages=transcript)
+            assert mgr.flush_pending(timeout=5.0)
+
+        # Each turn has 2-3 new messages + user + assistant strings (at most ~5-8 _scrub calls/turn).
+        # Quadratic rescanning over 20 turns (41 messages) would exceed 400+ _scrub calls.
+        assert scrub_calls < turns * 12, f"Expected linear _scrub count, got {scrub_calls}"
+        assert len(provider.seen) == turns
+        assert key not in repr(provider.seen)
+        # Final turn received the complete redacted transcript of all messages.
+        assert len(provider.seen[-1][2]) == len(transcript)
+    finally:
+        mgr.shutdown_all()
