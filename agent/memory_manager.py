@@ -13,7 +13,7 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
@@ -121,6 +121,33 @@ def _mask_learned_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
 
 def _compile_learned_pattern(tokens: set[str]) -> re.Pattern[str]:
     return re.compile("|".join(re.escape(t) for t in sorted(tokens, key=len, reverse=True)))
+
+
+_IMMUTABLE_SCALARS = (str, bytes, int, float, bool, type(None))
+
+
+def _freeze_for_change_check(value: Any) -> Any:
+    """Build an immutable structural snapshot to detect in-place mutations of cached messages."""
+    if isinstance(value, _IMMUTABLE_SCALARS):
+        return value
+    if isinstance(value, dict):
+        return (dict, tuple((k, _freeze_for_change_check(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return (list, tuple(_freeze_for_change_check(v) for v in value))
+    if isinstance(value, tuple):
+        return (tuple, tuple(_freeze_for_change_check(v) for v in value))
+    return (type(value), id(value))
+
+
+def _clone_containers(value: Any) -> Any:
+    """Clone mutable containers (dict/list) so cached redacted rows never alias caller objects."""
+    if isinstance(value, dict):
+        return {k: _clone_containers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_containers(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_containers(v) for v in value)
+    return value
 
 
 def _redact_for_provider(*values: Any, urls: bool = True, learned: Optional[set[str]] = None) -> Any:
@@ -258,7 +285,7 @@ class MemoryManager:
         self._write_executor: Optional[ThreadPoolExecutor] = None
         self._prefetch_executor: Optional[ThreadPoolExecutor] = None
         self._sync_executor_lock = threading.Lock()
-        # Per-session incremental redaction watermark (raw message refs, redacted prefix, learned secrets).
+        # Per-session incremental redaction state (structural snapshots, isolated redacted prefix, learned secrets).
         self._redaction_state: dict[str, dict[str, Any]] = {}
         self._redaction_lock = threading.Lock()
         # Futures by durability class ("write" / "prefetch") so shutdown can drain FIFO
@@ -503,53 +530,77 @@ class MemoryManager:
         assistant_content: str,
         messages: Optional[list[dict[str, Any]]],
     ) -> tuple[str, str, Optional[list[dict[str, Any]]]]:
-        """Redact turn strings and only newly appended messages for ``session_id``.
+        """Redact turn strings and only newly appended or mutated messages for ``session_id``.
 
         Runs on the background write worker so the main agent thread never scans the transcript.
-        Tracks a per-session redacted-prefix watermark and learned secret token set so redaction
-        scales linearly in total messages across a session while keeping previously seen secrets
-        masked on later turns.
+        Tracks per-session structural snapshots, isolated redacted copies, and learned secret
+        tokens (including which tokens have already been applied to the cached prefix) so
+        ``_scrub`` and container copies scale linearly in new/edited messages while preserving
+        full-transcript egress redaction invariants across turns and in-place edits.
         """
         with self._redaction_lock:
             state = self._redaction_state.setdefault(
                 session_id,
-                {"raw_refs": [], "redacted_prefix": [], "learned": set()},
+                {"raw_sigs": [], "redacted_prefix": [], "learned": set(), "prefix_learned": set()},
             )
             learned: set[str] = state["learned"]
-            prev_learned = set(learned)
+            prefix_learned: set[str] = state["prefix_learned"]
             if messages is None:
                 clean_user, clean_assistant = _redact_for_provider(
                     user_content, assistant_content, learned=learned
                 )
                 return clean_user, clean_assistant, None
 
-            raw_refs: list[Any] = state["raw_refs"]
-            max_prefix = min(len(messages), len(raw_refs))
-            prefix_len = 0
-            while prefix_len < max_prefix and messages[prefix_len] is raw_refs[prefix_len]:
-                prefix_len += 1
+            raw_sigs: list[Any] = state["raw_sigs"]
+            redacted_prefix: list[Any] = state["redacted_prefix"]
+            n_messages = len(messages)
+            n_cached = len(raw_sigs)
 
-            new_messages = messages[prefix_len:]
-            if new_messages:
-                clean_user, clean_assistant, redacted_new = _redact_for_provider(
-                    user_content, assistant_content, new_messages, learned=learned
+            if n_messages < n_cached:
+                del raw_sigs[n_messages:]
+                del redacted_prefix[n_messages:]
+                n_cached = n_messages
+
+            changed_indices: list[int] = []
+            changed_sigs: list[Any] = []
+            changed_messages: list[Any] = []
+            for idx in range(n_messages):
+                msg = messages[idx]
+                sig = _freeze_for_change_check(msg)
+                if idx >= n_cached or sig != raw_sigs[idx]:
+                    changed_indices.append(idx)
+                    changed_sigs.append(sig)
+                    changed_messages.append(msg)
+
+            if changed_messages:
+                clean_user, clean_assistant, redacted_changed = _redact_for_provider(
+                    user_content, assistant_content, changed_messages, learned=learned
                 )
             else:
                 clean_user, clean_assistant = _redact_for_provider(
                     user_content, assistant_content, learned=learned
                 )
-                redacted_new = []
+                redacted_changed = []
 
-            prefix_redacted = list(state["redacted_prefix"][:prefix_len])
-            newly_learned = learned - prev_learned
-            if newly_learned and prefix_redacted:
-                pattern = _compile_learned_pattern(newly_learned)
-                prefix_redacted = [_mask_learned_tokens(m, pattern) for m in prefix_redacted]
+            unapplied_learned = learned - prefix_learned
+            if unapplied_learned and n_cached:
+                changed_set = set(changed_indices)
+                pattern = _compile_learned_pattern(unapplied_learned)
+                for idx in range(n_cached):
+                    if idx not in changed_set:
+                        redacted_prefix[idx] = _mask_learned_tokens(redacted_prefix[idx], pattern)
+            prefix_learned.update(learned)
 
-            combined = prefix_redacted + list(redacted_new)
-            state["raw_refs"] = list(messages)
-            state["redacted_prefix"] = combined
-            return clean_user, clean_assistant, list(combined)
+            for idx, sig, redacted_msg in zip(changed_indices, changed_sigs, redacted_changed):
+                isolated = _clone_containers(redacted_msg)
+                if idx < len(raw_sigs):
+                    raw_sigs[idx] = sig
+                    redacted_prefix[idx] = isolated
+                else:
+                    raw_sigs.append(sig)
+                    redacted_prefix.append(isolated)
+
+            return clean_user, clean_assistant, list(redacted_prefix)
 
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
@@ -606,7 +657,7 @@ class MemoryManager:
                         from agent.daemon_pool import DaemonThreadPoolExecutor
                         setattr(self, attr, DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix=prefix))
                     except Exception as e:  # pragma: no cover - resource exhaustion
-                        logger.warning("Failed to create memory %s executor: %s", kind, e)
+                        logger.warning("Failed to create memory %s executor: %s", kind, e, exc_info=True)
                 executor = getattr(self, attr)
         return executor
 
@@ -696,7 +747,7 @@ class MemoryManager:
             remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 future.result(timeout=remaining)
-            except Exception:
+            except (TimeoutError, CancelledError, RuntimeError):
                 return False
         return True
 
@@ -825,8 +876,9 @@ class MemoryManager:
             for sid in [k for k in self._redaction_state if k != new_session_id]:
                 self._redaction_state.pop(sid, None)
             if reset and new_session_id in self._redaction_state:
-                self._redaction_state[new_session_id]["raw_refs"] = []
+                self._redaction_state[new_session_id]["raw_sigs"] = []
                 self._redaction_state[new_session_id]["redacted_prefix"] = []
+                self._redaction_state[new_session_id]["prefix_learned"] = set()
         if self._history is not None:
             self._history.session_id = new_session_id
         if rewound:  # forward only when set so it never pollutes providers' **kwargs
@@ -1031,8 +1083,15 @@ class MemoryManager:
     def shutdown_all(self) -> None:
         """Drain the background executors (bounded), then shut providers down in reverse order."""
         self._drain_sync_executor()
-        with self._redaction_lock:
-            self._redaction_state.clear()
+        if self._redaction_lock.acquire(blocking=False):
+            try:
+                self._redaction_state.clear()
+            finally:
+                self._redaction_lock.release()
+        else:
+            # An abandoned daemon write task still holds _redaction_lock past the drain deadline;
+            # detach the dict reference so shutdown stays bounded while the worker finishes on its old dict.
+            self._redaction_state = {}
         if self._history is not None:
             self._history.session_id = ""
             self._history = None
